@@ -37,96 +37,197 @@
 <main>
 <a class="top" href="/">← ngp.one</a>
 <h1>Privacy Policy</h1>
-<p class="date">Effective: November 26, 2026</p>
+<p class="date">Effective: December 2, 2026</p>
 
-<p>NGP ("<strong>we</strong>") operates the NGP browser and the ngp.one services. The short
-version: <strong>no ads, no analytics, no tracking, no selling or sharing of your data.</strong>
-We collect the minimum needed to run sign-in, sync, and updates.</p>
+<p>NGP (“<strong>we</strong>”) makes NGP Browser for Mac and NGP Phone for Android, and runs
+ngp.one, your NGP account at id.ngp.one and sync at sync.ngp.one. The short version:
+<strong>no ads, no analytics, no tracking, no selling or sharing of your data.</strong> We
+collect the minimum needed to run sign-in, sync, and updates. When a feature uses an
+outside service, such as your AI assistant, your device sends the data straight to that
+service, not through us.</p>
 
 <h2>What we collect</h2>
 <ul>
-<li><strong>X sign-in (only if you enable sync).</strong> When you log in with X we receive your
-public profile basics: X user id, handle, display name, and avatar. We do not
-receive your X password and we do not request your email.</li>
-<li><strong>Sync data (only if you enable sync).</strong> The browser data you choose to sync —
-such as bookmarks, history, passwords, open tabs, and settings — is stored on our
-servers so your devices can share it. It is encrypted in transit (TLS). For
-end-to-end encryption, set a sync passphrase in the browser; then we store data we
-cannot read.</li>
-<li><strong>Tokens and device links.</strong> We issue sign-in tokens to your browser (they
-expire; currently 30 days) and keep minimal records needed to operate them.</li>
-<li><strong>NGP Phone (only if you add it to your account).</strong> NGP Phone can join your
-NGP account by scanning a code on your account page. When it does, we keep its device
-name and its sign-in tokens, as we do for the browser. If you turn on sync on the
-phone, it reads your synced data from sync.ngp.one and sends its device info, as the
-browser does.</li>
-<li><strong>Server logs.</strong> Like any server, ours briefly logs technical details of requests
-(IP address, user agent, timestamps) for operations, debugging, and abuse
+<li><strong>X sign-in (only if you sign in).</strong> When you log in with X, X sends us your
+user id, handle, display name and profile picture. We keep the id, the handle and a link
+to the picture. X’s consent screen lists reading posts because X requires it for profile
+access; we never read your posts and keep no access to your X account. We never receive
+your X password or email.</li>
+<li><strong>Devices.</strong> For each device you link, the browser or a phone you add by
+scanning the code on your account page, we keep its name (for example “Pixel 9 · NGP
+Phone”) and when you linked it. Its sign-in tokens expire (after 30 days in the browser;
+after 15 minutes on the phone, which renews them). A device stays linked until you remove
+it on your account page.</li>
+<li><strong>Sync data (only if you enable sync).</strong> The browser data you sync — such as
+bookmarks, history, passwords, open tabs, and settings — is stored on our servers so your
+devices can share it. It is encrypted in transit (TLS), but it is not end-to-end
+encrypted: our server holds the keys and can read it. A phone you add reads your Mac’s
+open tabs, history, bookmarks and reading list, and sends only its own device info, such
+as its name, model and app version.</li>
+<li><strong>Server logs.</strong> Like any server, ours briefly logs technical details of
+requests (IP address, user agent, timestamps) for operations, debugging, and abuse
 prevention. Logs are routinely discarded.</li>
-<li><strong>Update checks.</strong> The browser periodically fetches a small static file from
-ngp.one to learn about new versions; the request carries no account identity.
-Downloads are served from GitHub, which sees the request like any website you
-visit.</li>
-<li><strong>Settings-reset report (only if you ask for it).</strong> Chromium's "Reset
-settings" dialog has a checkbox, "Help make NGP better by reporting the current
-settings." If you tick it, the settings affected by that reset — such as your
-startup and homepage URLs, default search engine, installed extensions, and
-shortcuts — are sent to us. You can inspect exactly what will be sent before you
-confirm; it is sent anonymously (no account identity, and we do not store your IP);
-and nothing is sent unless you opt in on that reset. Leave the box unchecked and
-nothing leaves your device.</li>
+<li><strong>Update checks.</strong> NGP’s apps periodically fetch a small static file from
+ngp.one to learn about new versions; the request carries no account identity. Downloads
+are served from our hosting (currently GitHub), which sees the request like any website
+you visit.</li>
+<li><strong>Settings-reset report (only if you ask for it).</strong> Chromium’s “Reset
+settings” dialog has a checkbox, “Help make NGP better by reporting the current
+settings.” If you tick it, the settings affected by that reset — such as your startup and
+homepage URLs, default search engine, installed extensions, and shortcuts — are sent to
+us. You can inspect exactly what will be sent before you confirm; it is sent anonymously
+(no account identity, and we do not store your IP); and nothing is sent unless you opt in
+on that reset. Leave the box unchecked and nothing leaves your device.</li>
 </ul>
 
-<h2>What we don't collect</h2>
+<h2>What we don’t collect</h2>
 <ul>
-<li>No automatic browsing telemetry or analytics in the browser. Your browsing stays
-on your device unless you turn on sync — and then it goes only to our sync server,
-for you. (The one thing you can send us is the opt-in settings-reset report above,
-and only when you tick that box.)</li>
-<li>The ngp.one website sets no cookies and runs no analytics.</li>
+<li>No analytics or telemetry in NGP Browser or NGP Phone. Your browsing reaches us only
+if you turn on sync, as the synced data above. (Besides sync, the one thing the browser
+can send us is the opt-in settings-reset report above, and only when you tick that
+box.)</li>
+<li>NGP’s websites use one sign-in cookie to keep you signed in, and logging out removes
+it. They set no other cookies and run no analytics.</li>
 </ul>
 
-<h2>Third parties</h2>
-<p>Sign-in uses X; installing extensions talks to Google's Chrome Web Store;
-downloads come from GitHub; our servers run on Google Cloud (us-central1) with TLS
-certificates from Let's Encrypt. Each handles data under its own privacy policy. We
-do not sell your data to anyone, and we share it with no one except these
-infrastructure providers as needed to run the Service.</p>
+<h2>NGP Browser</h2>
+<ul>
+<li><strong>Search.</strong> Grok (grok.com, run by xAI) is the built-in search engine. What
+you search for in the address bar goes to Grok, under xAI’s privacy policy. You can add
+another search engine in Settings.</li>
+<li><strong>Extensions.</strong> Extensions you install from the Chrome Web Store come from
+Google, and the browser checks Google for their updates, which tells Google which ones
+you have.</li>
+<li><strong>Grok Bot (only if you connect it).</strong> The Grok workforce page signs you in to
+Cursor, the service Grok Bot runs on. If you choose saved logins and push them to the
+Grok vault, their sites, usernames and passwords are uploaded to Cursor. They go to
+Cursor, not to us.</li>
+<li><strong>Translation and dictation</strong> run on your Mac with Apple’s on-device
+frameworks; nothing is sent for them. macOS downloads translation languages from
+Apple.</li>
+</ul>
+
+<h2>NGP Phone</h2>
+<p>NGP Phone is a home screen and assistant. It reads only what you allow in Android:
+notifications, contacts, texts, calendar, call log, approximate location, microphone,
+camera, photos, Bluetooth, and control of other apps (Accessibility). It asks for each
+during setup, when you turn on a feature, or the first time a task needs it, and you can
+turn any of them off in Android’s Settings. Once allowed, some are also read in the
+background, for example to keep Home’s weather and next event current or to catch an
+urgent text. We never receive what’s on your phone.</p>
+<ul>
+<li><strong>Your assistant.</strong> NGP Phone works with an AI assistant you pick: Grok
+(xAI), with your Grok sign-in or an xAI API key, or OpenAI, Claude (Anthropic), Gemini
+(Google) or a compatible server you name, with your own API key. Your phone sends data
+straight to that assistant, and to a backup assistant if you set one, under that
+provider’s terms and privacy policy. Nothing goes to an assistant until you set one up.
+<ul>
+<li>When you ask for something, NGP sends your request and what the task needs: the date
+and time; your phone’s model, Android version and app names; your battery, next alarm and
+next calendar event; a few relevant memories; and any messages, contacts, events or calls
+it looks up.</li>
+<li>When it operates an app for you, it sends what’s on that app’s screen, including a
+screenshot. It skips the screenshot when a verification code is showing.</li>
+<li>If you turn on notification sorting (off by default), new notifications go to be
+sorted: the app, sender, title and text, and earlier messages in that conversation.
+Summaries you open, like Catch me up, send the messages they summarize.</li>
+<li>Photos go only when you ask about one, share one with NGP, or turn on “look at
+photos”.</li>
+<li>Verification codes in text are removed before anything is sent. A photo you send can
+still show one.</li>
+</ul>
+</li>
+<li><strong>Voice.</strong> “Hey Grok” (off by default) listens on the phone; no audio is
+stored or sent, and only what you say after it goes to your assistant, as text. When you
+tap to talk, your phone’s speech recognizer turns your voice into text; on most phones
+that’s Google’s, which may work online. NGP speaks with on-device voices, unless you turn
+on the speech engine’s online voice (off by default); then what NGP says goes to that
+engine’s maker, Google on most phones, to be spoken.</li>
+<li><strong>Other services.</strong> Weather sends your approximate location, rounded, to
+Open-Meteo. Nearby places send what you’re looking for and a small area around you to
+OpenStreetMap. Android’s geocoder (Google’s on most phones) turns your position and
+calendar event locations into places. Web search during a task uses your phone’s search
+app, or Google. The built-in browser searches with Grok (grok.com), and turns off Google
+Safe Browsing and WebView usage reports.</li>
+<li><strong>Calls and emergencies.</strong> Call screening (off until you turn it on) runs on
+the phone: it silences calls from numbers you don’t know, and never answers, records or
+blocks a call. When someone you know texts you in an emergency, NGP can offer a reply,
+such as “On my way” or a map link to where you are; it’s sent only after you allow it.
+NGP never contacts emergency services.</li>
+<li><strong>Acting for you.</strong> NGP asks before it sends, calls, pays, posts or deletes
+anything, unless you’ve set it to act on its own: a routine you created, or an approval
+you marked “Always allowed”. It changes ordinary settings, like Wi-Fi, without asking
+unless you turn on “Ask before changing settings”. With notification sorting on, it also
+does small chores by itself, like putting a notification away or marking an email as
+read.</li>
+<li><strong>On the phone.</strong> NGP keeps what it needs on the phone, such as recent
+notifications and conversations, your memories, and photos you kept (for 14 days). It
+stays out of Android’s cloud backup. Uninstalling NGP Phone, or clearing its storage in
+Android’s Settings, deletes everything it keeps.</li>
+</ul>
+
+<h2>Outside services</h2>
+<p>We don’t sell your data, and we share what our servers hold with no one except the
+providers that run them. The apps send data to outside services only for features you
+use, straight from your device:</p>
+<ul>
+<li>X: sign-in.</li>
+<li>xAI (Grok): search in NGP Browser and NGP Phone’s browser; NGP Phone’s default
+assistant and Grok sign-in.</li>
+<li>OpenAI, Anthropic, Google (Gemini) or a server you name: only if you pick one as NGP
+Phone’s assistant.</li>
+<li>Cursor: only if you connect Grok Bot in NGP Browser.</li>
+<li>Google: Chrome Web Store extensions in NGP Browser. On most Android phones, Google also
+provides the speech recognition, online voice and geocoder NGP Phone uses, and web search
+during tasks.</li>
+<li>Open-Meteo and OpenStreetMap: weather and nearby places on NGP Phone.</li>
+<li>Apple: translation languages that macOS downloads.</li>
+<li>GitHub: downloads of NGP’s apps.</li>
+<li>Google Cloud (us-central1) and Let’s Encrypt: our servers and their certificates.</li>
+</ul>
+<p>Each handles data under its own terms and privacy policy.</p>
 
 <h2>Retention and deletion</h2>
-<p>Synced data and account records are kept while you use the Service. Turning off
-NGP sync in the browser removes its local credentials; to have your server-side
-data deleted, contact us (below) with your X handle and we will remove it. Tokens
-expire on their own. This is an early-stage service: we may also reset or delete
-stored sync data as part of maintenance — keep your own copies of anything
-important.</p>
+<p>We keep your account record (X user id, handle, picture link and join date), your
+linked devices and your synced data until you ask us to delete them. On your account page
+you can remove a device or all of them, and log out; a removed device keeps access until
+its current token expires. To delete your account and synced data, contact us (below) and
+we’ll delete both. Turning off NGP sync, or signing out, removes the sign-in from that
+device only; on NGP Phone, signing out also deletes the synced data on the phone. This is
+an early-stage service, so we may also reset or delete stored sync data during
+maintenance. Keep your own copies of anything important.</p>
 
 <h2>Security</h2>
 <p>Everything is served over TLS; access to servers is limited to the operator. No
-system is perfectly secure, and this is experimental software — do not store
-anything in sync whose loss or exposure you cannot afford, or use a sync
-passphrase.</p>
+system is perfectly secure, and this is experimental software — do not store anything in
+sync whose loss or exposure you cannot afford.</p>
 
 <h2>Your choices</h2>
 <ul>
-<li>Sync is <strong>off by default</strong> — "Don't use sync" keeps the browser fully local.</li>
-<li>"Turn off NGP sync" in the profile menu disconnects the account.</li>
-<li>A sync passphrase makes synced data unreadable to us.</li>
-<li>You can request deletion of your server-side data at any time.</li>
+<li>Sync is <strong>off by default</strong> — “Don’t use sync” keeps your bookmarks, history and
+passwords on your Mac.</li>
+<li>“Turn off NGP sync” in the profile menu, or Sign out in Settings › My account,
+disconnects the browser.</li>
+<li>Your account page shows what’s synced and lets you remove devices and log out.</li>
+<li>On NGP Phone you choose your assistant and what NGP may read; notification sorting,
+“Hey Grok”, call screening and “look at photos” stay off until you turn them on. In
+Memory you can edit or delete what NGP remembers, or forget everything.</li>
+<li>You can ask us to delete your account and synced data at any time.</li>
 </ul>
 
 <h2>Children</h2>
-<p>The Service is not directed at children under 16, and we do not knowingly collect
-their data.</p>
+<p>NGP is not for anyone under 18, and we don’t knowingly collect data from them.</p>
 
 <h2>Changes</h2>
-<p>We may update this policy by posting a revised version here with a new effective
-date.</p>
+<p>We may update this policy by posting a revised version here with a new effective date.
+If a change is material, we’ll post it at least 14 days before it takes effect and say at
+the top what changed.</p>
 
 <h2>Contact</h2>
 <p>Privacy requests: open an issue at
 <a href="https://github.com/orzelig/ngp-releases/issues">github.com/orzelig/ngp-releases</a>
-(or request a private channel there and we will provide one).</p>
+asking for a private channel, and we’ll provide one. Don’t post your X handle or anything
+personal in the issue.</p>
 </main>
 </body>
 </html>
