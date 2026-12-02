@@ -686,11 +686,11 @@ var accountTmpl = template.Must(template.New("account").Parse(`<!doctype html>
   <div class="card list">
     {{range .Synced}}<div class="srow"><span class="sname">{{.Name}}</span><span class="scount">{{.Count}}</span></div>{{end}}
   </div>
-  <p class="note sub">Stored on <b>sync.ngp.one</b> and encrypted in transit. With a sync passphrase set in the browser, we can&rsquo;t read it. Choose which types sync in the browser&rsquo;s <b>Settings</b>.</p>
+  <p class="note sub">Stored on <b>sync.ngp.one</b> and encrypted in transit. It isn&rsquo;t end-to-end encrypted, so NGP&rsquo;s server can read it.</p>
   {{else if .SyncOK}}
   <div class="card"><p class="note">Nothing is syncing yet. Open <b>id.ngp.one/login</b> in the NGP browser and click <b>Enable sync</b>.</p></div>
   {{else}}
-  <div class="card"><p class="note">Your data syncs through <b>sync.ngp.one</b>, encrypted in transit, and is managed in the NGP browser. With a sync passphrase set in the browser, we can&rsquo;t read it. Live item counts are temporarily unavailable.</p></div>
+  <div class="card"><p class="note">Your data syncs through <b>sync.ngp.one</b>, encrypted in transit, and is managed in the NGP browser. It isn&rsquo;t end-to-end encrypted, so NGP&rsquo;s server can read it. Live item counts are temporarily unavailable.</p></div>
   {{end}}
 
   {{if .Pending}}

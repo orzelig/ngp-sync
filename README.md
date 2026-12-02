@@ -23,9 +23,9 @@ browser ──(bearer JWT)──► sync.ngp.one (go-sync) ──► dynamodb-lo
 
 By default, sync uses Chromium's keystore encryption, whose key the server
 derives itself (`KeystoreKeyForClient`) — so payloads are encrypted in transit
-and at rest, but the server **can** read them (it holds the key). Setting a sync
-passphrase in the browser makes sync end-to-end encrypted; only then does the
-server store ciphertext it cannot read.
+and at rest, but the server **can** read them (it holds the key). NGP Browser
+removes Chromium's sync setup page, so no sync passphrase can be set and sync is
+never end-to-end encrypted.
 
 ## Components
 
