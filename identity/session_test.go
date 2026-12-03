@@ -90,7 +90,7 @@ func TestPostAuthRefusesSessionWithoutUser(t *testing.T) {
 	}
 	cleared := false
 	for _, c := range rec.Result().Cookies() {
-		cleared = cleared || (c.Name == sessionCookieName && c.MaxAge < 0)
+		cleared = cleared || (c.Name == e.app.sessionCookieName() && c.MaxAge < 0)
 	}
 	if !cleared {
 		t.Error("session cookie not cleared")
