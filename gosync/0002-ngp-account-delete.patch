@@ -1,0 +1,1629 @@
+diff --git a/auth/jwt.go b/auth/jwt.go
+index 86e8f7c..5f4c4af 100644
+--- a/auth/jwt.go
++++ b/auth/jwt.go
+@@ -7,7 +7,6 @@ import (
+ 	"crypto/hmac"
+ 	"crypto/sha256"
+ 	"encoding/base64"
+-	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"os"
+@@ -41,39 +40,47 @@ func looksLikeJWT(tkn string) bool { return strings.Count(tkn, ".") == 2 }
+ // All devices presenting the same subject share one ClientID, which is what
+ // makes them one sync chain.
+ func authenticateJWT(secret []byte, tkn string) (string, error) {
++	c, err := verifyJWT(secret, tkn)
++	if err != nil {
++		return "", err
++	}
++	return ClientIDForAccount(c.Sub), nil
++}
++
++// verifyJWT checks the token's signature, expiry, audience and subject, and
++// returns its claims only when all of them hold.
++func verifyJWT(secret []byte, tkn string) (*jwtClaims, error) {
+ 	parts := strings.Split(tkn, ".")
+ 	if len(parts) != 3 {
+-		return "", errors.New("malformed jwt")
++		return nil, errors.New("malformed jwt")
+ 	}
+ 	mac := hmac.New(sha256.New, secret)
+ 	mac.Write([]byte(parts[0] + "." + parts[1]))
+ 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+ 	if err != nil {
+-		return "", errors.New("bad jwt signature encoding")
++		return nil, errors.New("bad jwt signature encoding")
+ 	}
+ 	if !hmac.Equal(sig, mac.Sum(nil)) {
+-		return "", errors.New("jwt signature mismatch")
++		return nil, errors.New("jwt signature mismatch")
+ 	}
+ 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+ 	if err != nil {
+-		return "", errors.New("bad jwt payload encoding")
++		return nil, errors.New("bad jwt payload encoding")
+ 	}
+ 	var c jwtClaims
+ 	if err := json.Unmarshal(payload, &c); err != nil {
+-		return "", err
++		return nil, err
+ 	}
+ 	if time.Now().Unix() >= c.Exp {
+-		return "", errors.New("jwt expired")
++		return nil, errors.New("jwt expired")
+ 	}
+ 	if c.Aud != jwtAudience {
+-		return "", errors.New("jwt wrong audience")
++		return nil, errors.New("jwt wrong audience")
+ 	}
+ 	if c.Sub == "" {
+-		return "", errors.New("jwt empty subject")
++		return nil, errors.New("jwt empty subject")
+ 	}
+-	// Same keyspace shape as Brave's ClientIDs (64 hex chars).
+-	id := sha256.Sum256([]byte("ngp-client-id|" + c.Sub))
+-	return hex.EncodeToString(id[:]), nil
++	return &c, nil
+ }
+ 
+ // KeystoreKeyForClient derives a stable per-account keystore key so standard
+diff --git a/auth/ngp_account.go b/auth/ngp_account.go
+new file mode 100644
+index 0000000..b4073c0
+--- /dev/null
++++ b/auth/ngp_account.go
+@@ -0,0 +1,52 @@
++package auth
++
++// ngp-sync: account deletion (gosync/0002-ngp-account-delete.patch). The
++// ClientID derivation shared by the JWT path and the admin delete endpoint, and
++// the verified issue time of a request's JWT for the deleted-account check.
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http"
++	"regexp"
++	"strings"
++)
++
++// accountIDRe is the shape of an account id the admin endpoint accepts:
++// "x:" and an X user id. Nothing else names an account.
++var accountIDRe = regexp.MustCompile(`^x:[A-Za-z0-9_-]{1,64}$`)
++
++// ValidAccountID reports whether id is an "x:<xid>" account id.
++func ValidAccountID(id string) bool { return accountIDRe.MatchString(id) }
++
++// ClientIDForAccount maps a JWT subject ("x:<xid>") to its sync ClientID: 64
++// hex characters, the same keyspace shape as Brave's ClientIDs. Every token
++// for the same subject lands on the same ClientID.
++func ClientIDForAccount(sub string) string {
++	id := sha256.Sum256([]byte("ngp-client-id|" + sub))
++	return hex.EncodeToString(id[:])
++}
++
++// JWTIssuedAt returns the iat of the request's bearer JWT. isJWT is false when
++// JWT auth is off or the bearer token is not JWT-shaped (a Brave-style token).
++// For a JWT the iat is returned only after the signature, expiry and audience
++// are verified, so a forged iat is never read; a token without iat gives 0.
++func JWTIssuedAt(r *http.Request) (iat int64, isJWT bool, err error) {
++	secret := JWTSecret()
++	if secret == nil {
++		return 0, false, nil
++	}
++	h := r.Header.Get("Authorization")
++	if !strings.HasPrefix(h, bearerPrefix) {
++		return 0, false, nil
++	}
++	tkn := strings.TrimPrefix(h, bearerPrefix)
++	if !looksLikeJWT(tkn) {
++		return 0, false, nil
++	}
++	c, err := verifyJWT(secret, tkn)
++	if err != nil {
++		return 0, true, err
++	}
++	return c.Iat, true, nil
++}
+diff --git a/auth/ngp_account_test.go b/auth/ngp_account_test.go
+new file mode 100644
+index 0000000..67b86a4
+--- /dev/null
++++ b/auth/ngp_account_test.go
+@@ -0,0 +1,59 @@
++package auth
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++// The admin endpoint and the JWT path must name the same ClientID.
++func TestNGPUnitClientIDForAccount(t *testing.T) {
++	t.Setenv("SYNC_JWT_SECRET", "test-secret")
++	sum := sha256.Sum256([]byte("ngp-client-id|x:42"))
++	if got := ClientIDForAccount("x:42"); got != hex.EncodeToString(sum[:]) {
++		t.Fatalf("ClientIDForAccount changed: %s", got)
++	}
++	id, err := authorizeWithBearer(t, mintTestJWT(t, []byte("test-secret"), "x:42", jwtAudience, time.Now().Add(time.Hour)))
++	if err != nil || id != ClientIDForAccount("x:42") {
++		t.Fatalf("jwt path ClientID %q (%v) differs", id, err)
++	}
++}
++
++func TestNGPUnitValidAccountID(t *testing.T) {
++	for _, ok := range []string{"x:1", "x:4242", "x:abc_DEF-9", "x:" + strings.Repeat("9", 64)} {
++		if !ValidAccountID(ok) {
++			t.Errorf("%q refused", ok)
++		}
++	}
++	for _, bad := range []string{"", "x:", "x", "4242", "X:1", "x:../a", "x:1/2", "x:1 ", " x:1", "x:1\n", "x:" + strings.Repeat("9", 65)} {
++		if ValidAccountID(bad) {
++			t.Errorf("%q accepted", bad)
++		}
++	}
++}
++
++// The iat is read only from a token whose signature verifies.
++func TestNGPUnitJWTIssuedAt(t *testing.T) {
++	t.Setenv("SYNC_JWT_SECRET", "test-secret")
++	tok := mintTestJWT(t, []byte("test-secret"), "x:42", jwtAudience, time.Now().Add(time.Hour))
++	req := httptest.NewRequest("POST", "/v2/command/", nil)
++	req.Header.Set("Authorization", "Bearer "+tok)
++	iat, isJWT, err := JWTIssuedAt(req)
++	if err != nil || !isJWT || iat <= 0 {
++		t.Fatalf("iat=%d isJWT=%v err=%v", iat, isJWT, err)
++	}
++
++	forged := mintTestJWT(t, []byte("wrong-secret"), "x:42", jwtAudience, time.Now().Add(time.Hour))
++	req.Header.Set("Authorization", "Bearer "+forged)
++	if iat, isJWT, err := JWTIssuedAt(req); err == nil || !isJWT || iat != 0 {
++		t.Fatalf("forged token read: iat=%d isJWT=%v err=%v", iat, isJWT, err)
++	}
++
++	req.Header.Set("Authorization", "Bearer bm90LWEtand0")
++	if _, isJWT, _ := JWTIssuedAt(req); isJWT {
++		t.Fatal("brave-style token taken for a jwt")
++	}
++}
+diff --git a/controller/controller.go b/controller/controller.go
+index 9c7b836..3421c44 100644
+--- a/controller/controller.go
++++ b/controller/controller.go
+@@ -27,6 +27,7 @@ const (
+ func SyncRouter(cache *cache.Cache, datastore datastore.Datastore) chi.Router {
+ 	r := chi.NewRouter()
+ 	r.Use(syncMiddleware.Auth)
++	r.Use(syncMiddleware.DeletedAccount) // ngp-sync: refuse tokens of a deleted account
+ 	r.Use(syncMiddleware.DisabledChain)
+ 	r.Method("POST", "/command/", middleware.InstrumentHandler("Command", Command(cache, datastore)))
+ 	return r
+diff --git a/datastore/ngp_account_delete.go b/datastore/ngp_account_delete.go
+new file mode 100644
+index 0000000..f500a4a
+--- /dev/null
++++ b/datastore/ngp_account_delete.go
+@@ -0,0 +1,279 @@
++package datastore
++
++// ngp-sync: account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008).
++//
++// A deleted account leaves exactly one item behind: its deletion marker, in a
++// partition of its own (DeletedAccountsPartition), holding the account's
++// ClientID and the deletion time and nothing else. Old tokens are refused
++// against it, and it is removed DeletionMarkerRetention later. The privacy page
++// publishes both what the marker holds and its 90 days: change either and
++// site/privacy.html changes in the same pull request.
++//
++// These are methods on *Dynamo only; the Datastore interface is not extended.
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"time"
++
++	"github.com/aws/aws-sdk-go-v2/aws"
++	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
++	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
++)
++
++const (
++	// DeletedAccountsPartition is the ClientID under which deletion markers
++	// live. It is not 64 hex characters, so no account's ClientID can be it.
++	DeletedAccountsPartition = "ngp_deleted_accounts"
++
++	// DeletionMarkerRetention is how long a deletion marker is kept and obeyed:
++	// the longest an access token can live (identity's clampTTLDays caps at 90
++	// days). Published on the privacy page.
++	DeletionMarkerRetention = 90 * 24 * time.Hour
++
++	// WipeMaxPasses is how many query-and-delete passes a wipe makes before it
++	// gives up on a partition that keeps refilling.
++	WipeMaxPasses = 5
++
++	maxBatchWriteItemSize = 25 // Limited by AWS.
++	maxUnprocessedRetries = 8
++)
++
++// DeletionMarker is the one item a deleted account leaves behind.
++type DeletionMarker struct {
++	ClientID  string // DeletedAccountsPartition
++	ID        string // the deleted account's ClientID
++	DeletedAt int64  // unix seconds
++}
++
++// DeletionMarkerExpired reports whether a marker written at deletedAt (unix
++// seconds) is past DeletionMarkerRetention at now: then it is ignored and swept.
++func DeletionMarkerExpired(deletedAt int64, now time.Time) bool {
++	return now.Unix()-deletedAt > int64(DeletionMarkerRetention/time.Second)
++}
++
++func validWipeTarget(clientID string) error {
++	if clientID == "" || clientID == DeletedAccountsPartition {
++		return errors.New("refusing to wipe this partition")
++	}
++	return nil
++}
++
++// PutDeletionMarker records that clientID's account was deleted at deletedAt
++// (unix seconds), replacing an earlier marker.
++func (dynamo *Dynamo) PutDeletionMarker(ctx context.Context, clientID string, deletedAt int64) error {
++	if err := validWipeTarget(clientID); err != nil {
++		return err
++	}
++	av, err := attributevalue.MarshalMap(DeletionMarker{
++		ClientID:  DeletedAccountsPartition,
++		ID:        clientID,
++		DeletedAt: deletedAt,
++	})
++	if err != nil {
++		return fmt.Errorf("error marshalling deletion marker: %w", err)
++	}
++	if _, err := dynamo.PutItem(ctx, &dynamodb.PutItemInput{
++		Item:      av,
++		TableName: aws.String(Table),
++	}); err != nil {
++		return fmt.Errorf("error writing deletion marker: %w", err)
++	}
++	return nil
++}
++
++// GetDeletionMarker returns when clientID's account was deleted, if a marker
++// exists. It reads consistently, so a marker just written is seen at once.
++func (dynamo *Dynamo) GetDeletionMarker(ctx context.Context, clientID string) (int64, bool, error) {
++	key, err := attributevalue.MarshalMap(PrimaryKey{ClientID: DeletedAccountsPartition, ID: clientID})
++	if err != nil {
++		return 0, false, fmt.Errorf("error marshalling deletion marker key: %w", err)
++	}
++	out, err := dynamo.GetItem(ctx, &dynamodb.GetItemInput{
++		Key:            key,
++		TableName:      aws.String(Table),
++		ConsistentRead: aws.Bool(true),
++	})
++	if err != nil {
++		return 0, false, fmt.Errorf("error reading deletion marker: %w", err)
++	}
++	if len(out.Item) == 0 {
++		return 0, false, nil
++	}
++	var m DeletionMarker
++	if err := attributevalue.UnmarshalMap(out.Item, &m); err != nil {
++		return 0, false, fmt.Errorf("error unmarshalling deletion marker: %w", err)
++	}
++	return m.DeletedAt, true, nil
++}
++
++// wipeKey is the part of an item a wipe reads: its key, and its data type for
++// the cache keys to drop.
++type wipeKey struct {
++	ClientID string
++	ID       string
++	DataType *int
++}
++
++func (dynamo *Dynamo) queryPartitionKeys(ctx context.Context, clientID string) ([]wipeKey, error) {
++	keyCond := expression.KeyEqual(expression.Key(pk), expression.Value(clientID))
++	proj := expression.NamesList(expression.Name(pk), expression.Name(sk), expression.Name(dataTypeAttrName))
++	expr, err := expression.NewBuilder().WithKeyCondition(keyCond).WithProjection(proj).Build()
++	if err != nil {
++		return nil, fmt.Errorf("error building wipe query: %w", err)
++	}
++	paginator := dynamodb.NewQueryPaginator(dynamo.Client, &dynamodb.QueryInput{
++		ExpressionAttributeNames:  expr.Names(),
++		ExpressionAttributeValues: expr.Values(),
++		KeyConditionExpression:    expr.KeyCondition(),
++		ProjectionExpression:      expr.Projection(),
++		ConsistentRead:            aws.Bool(true),
++		TableName:                 aws.String(Table),
++	})
++	var keys []wipeKey
++	for paginator.HasMorePages() {
++		page, err := paginator.NextPage(ctx)
++		if err != nil {
++			return nil, fmt.Errorf("error querying partition to wipe: %w", err)
++		}
++		var pageKeys []wipeKey
++		if err := attributevalue.UnmarshalListOfMaps(page.Items, &pageKeys); err != nil {
++			return nil, fmt.Errorf("error unmarshalling keys to wipe: %w", err)
++		}
++		keys = append(keys, pageKeys...)
++	}
++	return keys, nil
++}
++
++func (dynamo *Dynamo) batchDelete(ctx context.Context, keys []wipeKey) error {
++	for i := 0; i < len(keys); i += maxBatchWriteItemSize {
++		j := min(i+maxBatchWriteItemSize, len(keys))
++		reqs := make([]types.WriteRequest, 0, j-i)
++		for _, k := range keys[i:j] {
++			reqs = append(reqs, types.WriteRequest{DeleteRequest: &types.DeleteRequest{
++				Key: map[string]types.AttributeValue{
++					pk: &types.AttributeValueMemberS{Value: k.ClientID},
++					sk: &types.AttributeValueMemberS{Value: k.ID},
++				},
++			}})
++		}
++		pending := map[string][]types.WriteRequest{Table: reqs}
++		for try := 0; len(pending) > 0; try++ {
++			if try > maxUnprocessedRetries {
++				return errors.New("error deleting items: unprocessed items remain")
++			}
++			if try > 0 {
++				select {
++				case <-ctx.Done():
++					return ctx.Err()
++				case <-time.After(time.Duration(try*50) * time.Millisecond):
++				}
++			}
++			out, err := dynamo.BatchWriteItem(ctx, &dynamodb.BatchWriteItemInput{RequestItems: pending})
++			if err != nil {
++				return fmt.Errorf("error deleting items: %w", err)
++			}
++			pending = out.UnprocessedItems
++		}
++	}
++	return nil
++}
++
++// WipeClient deletes every item whose partition key is clientID,
++// unconditionally: sync entities, Client# and Server# tag items, the item
++// count, and a disabled_chain marker. It repeats until a query finds nothing,
++// and fails after WipeMaxPasses passes that still find items. It returns how
++// many items it deleted and the data types it saw, for the cache keys.
++func (dynamo *Dynamo) WipeClient(ctx context.Context, clientID string) (int, []int, error) {
++	if err := validWipeTarget(clientID); err != nil {
++		return 0, nil, err
++	}
++	deleted := 0
++	seen := map[int]bool{}
++	var dataTypes []int
++	for pass := 0; ; pass++ {
++		keys, err := dynamo.queryPartitionKeys(ctx, clientID)
++		if err != nil {
++			return deleted, dataTypes, err
++		}
++		if len(keys) == 0 {
++			return deleted, dataTypes, nil
++		}
++		if pass == WipeMaxPasses {
++			return deleted, dataTypes, fmt.Errorf("partition still has %d items after %d passes", len(keys), pass)
++		}
++		for _, k := range keys {
++			if k.DataType != nil && !seen[*k.DataType] {
++				seen[*k.DataType] = true
++				dataTypes = append(dataTypes, *k.DataType)
++			}
++		}
++		if err := dynamo.batchDelete(ctx, keys); err != nil {
++			return deleted, dataTypes, err
++		}
++		deleted += len(keys)
++	}
++}
++
++// SweepDeletionMarkers removes the markers past DeletionMarkerRetention at now
++// and returns how many it removed. A marker rewritten since the query (the
++// same account deleted again) is left alone.
++func (dynamo *Dynamo) SweepDeletionMarkers(ctx context.Context, now time.Time) (int, error) {
++	cutoff := now.Add(-DeletionMarkerRetention).Unix()
++	keyCond := expression.KeyEqual(expression.Key(pk), expression.Value(DeletedAccountsPartition))
++	filter := expression.Name("DeletedAt").LessThan(expression.Value(cutoff))
++	expr, err := expression.NewBuilder().WithKeyCondition(keyCond).WithFilter(filter).Build()
++	if err != nil {
++		return 0, fmt.Errorf("error building sweep query: %w", err)
++	}
++	paginator := dynamodb.NewQueryPaginator(dynamo.Client, &dynamodb.QueryInput{
++		ExpressionAttributeNames:  expr.Names(),
++		ExpressionAttributeValues: expr.Values(),
++		KeyConditionExpression:    expr.KeyCondition(),
++		FilterExpression:          expr.Filter(),
++		TableName:                 aws.String(Table),
++	})
++	removed := 0
++	for paginator.HasMorePages() {
++		page, err := paginator.NextPage(ctx)
++		if err != nil {
++			return removed, fmt.Errorf("error querying deletion markers: %w", err)
++		}
++		var markers []DeletionMarker
++		if err := attributevalue.UnmarshalListOfMaps(page.Items, &markers); err != nil {
++			return removed, fmt.Errorf("error unmarshalling deletion markers: %w", err)
++		}
++		for _, m := range markers {
++			if !DeletionMarkerExpired(m.DeletedAt, now) {
++				continue
++			}
++			cond := expression.Name("DeletedAt").Equal(expression.Value(m.DeletedAt))
++			condExpr, err := expression.NewBuilder().WithCondition(cond).Build()
++			if err != nil {
++				return removed, fmt.Errorf("error building sweep delete: %w", err)
++			}
++			_, err = dynamo.DeleteItem(ctx, &dynamodb.DeleteItemInput{
++				TableName: aws.String(Table),
++				Key: map[string]types.AttributeValue{
++					pk: &types.AttributeValueMemberS{Value: DeletedAccountsPartition},
++					sk: &types.AttributeValueMemberS{Value: m.ID},
++				},
++				ConditionExpression:       condExpr.Condition(),
++				ExpressionAttributeNames:  condExpr.Names(),
++				ExpressionAttributeValues: condExpr.Values(),
++			})
++			var ccf *types.ConditionalCheckFailedException
++			if errors.As(err, &ccf) {
++				continue
++			}
++			if err != nil {
++				return removed, fmt.Errorf("error deleting deletion marker: %w", err)
++			}
++			removed++
++		}
++	}
++	return removed, nil
++}
+diff --git a/middleware/ngp_deleted_account.go b/middleware/ngp_deleted_account.go
+new file mode 100644
+index 0000000..4ce9cd7
+--- /dev/null
++++ b/middleware/ngp_deleted_account.go
+@@ -0,0 +1,65 @@
++package middleware
++
++// ngp-sync: account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008).
++
++import (
++	"context"
++	"net/http"
++	"time"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/datastore"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++// DeletionMarkerReader reads an account's deletion marker. *datastore.Dynamo
++// implements it.
++type DeletionMarkerReader interface {
++	GetDeletionMarker(ctx context.Context, clientID string) (int64, bool, error)
++}
++
++// DeletedAccount refuses a JWT issued at or before its account's deletion: a
++// token with iat <= DeletedAt gets 401, so a browser still holding one cannot
++// upload into the deleted account. A token from a later sign-in passes and
++// finds an empty account. A marker past DeletionMarkerRetention is ignored.
++// It fails closed: a marker that cannot be read is a 500. Brave-style tokens
++// pass unchanged; their ClientIDs are not x: accounts.
++//
++// It runs after Auth, which has verified the token, and before DisabledChain.
++func DeletedAccount(next http.Handler) http.Handler {
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		ctx := r.Context()
++		iat, isJWT, err := auth.JWTIssuedAt(r)
++		if !isJWT {
++			next.ServeHTTP(w, r)
++			return
++		}
++		if err != nil {
++			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++			return
++		}
++		clientID, ok := ctx.Value(syncContext.ContextKeyClientID).(string)
++		if !ok {
++			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++			return
++		}
++		db, ok := ctx.Value(syncContext.ContextKeyDatastore).(DeletionMarkerReader)
++		if !ok {
++			http.Error(w, "unable to complete request", http.StatusInternalServerError)
++			return
++		}
++		deletedAt, found, err := db.GetDeletionMarker(ctx, clientID)
++		if err != nil {
++			log.Error().Err(err).Msg("Read deletion marker failed")
++			http.Error(w, "unable to complete request", http.StatusInternalServerError)
++			return
++		}
++		if found && !datastore.DeletionMarkerExpired(deletedAt, time.Now()) && iat <= deletedAt {
++			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++			return
++		}
++		next.ServeHTTP(w, r)
++	})
++}
+diff --git a/middleware/ngp_deleted_account_test.go b/middleware/ngp_deleted_account_test.go
+new file mode 100644
+index 0000000..c162340
+--- /dev/null
++++ b/middleware/ngp_deleted_account_test.go
+@@ -0,0 +1,132 @@
++package middleware_test
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/auth/authtest"
++	"github.com/brave/go-sync/datastore"
++	"github.com/brave/go-sync/middleware"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++type fakeMarkers struct {
++	at    map[string]int64
++	err   error
++	reads int
++}
++
++func (f *fakeMarkers) GetDeletionMarker(_ context.Context, clientID string) (int64, bool, error) {
++	f.reads++
++	if f.err != nil {
++		return 0, false, f.err
++	}
++	at, ok := f.at[clientID]
++	return at, ok, nil
++}
++
++func mintJWT(secret, sub string, iat int64) string {
++	enc := base64.RawURLEncoding
++	h := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
++	p := enc.EncodeToString([]byte(fmt.Sprintf(`{"iss":"t","sub":%q,"aud":"ngp-sync","iat":%d,"exp":%d}`,
++		sub, iat, time.Now().Add(time.Hour).Unix())))
++	mac := hmac.New(sha256.New, []byte(secret))
++	mac.Write([]byte(h + "." + p))
++	return h + "." + p + "." + enc.EncodeToString(mac.Sum(nil))
++}
++
++// serve runs the request through Auth and DeletedAccount, as SyncRouter does.
++func serve(t *testing.T, db any, token string) int {
++	t.Helper()
++	ctx := context.WithValue(context.Background(), syncContext.ContextKeyDatastore, db)
++	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/command/", nil)
++	req.Header.Set("Authorization", "Bearer "+token)
++	rec := httptest.NewRecorder()
++	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
++	middleware.Auth(middleware.DeletedAccount(ok)).ServeHTTP(rec, req)
++	return rec.Code
++}
++
++func TestNGPUnitDeletedAccountMiddleware(t *testing.T) {
++	t.Setenv("SYNC_JWT_SECRET", "jwt-secret")
++	now := time.Now().Unix()
++	deletedAt := now - 60
++	victim := auth.ClientIDForAccount("x:4242")
++	db := &fakeMarkers{at: map[string]int64{victim: deletedAt}}
++
++	cases := []struct {
++		name  string
++		token string
++		want  int
++	}{
++		{"issued before the delete", mintJWT("jwt-secret", "x:4242", deletedAt-10), http.StatusUnauthorized},
++		{"issued in the delete's second", mintJWT("jwt-secret", "x:4242", deletedAt), http.StatusUnauthorized},
++		{"no iat", mintJWT("jwt-secret", "x:4242", 0), http.StatusUnauthorized},
++		{"issued after the delete", mintJWT("jwt-secret", "x:4242", deletedAt+1), http.StatusOK},
++		{"another account", mintJWT("jwt-secret", "x:7", deletedAt-10), http.StatusOK},
++	}
++	for _, c := range cases {
++		if got := serve(t, db, c.token); got != c.want {
++			t.Errorf("%s: %d, want %d", c.name, got, c.want)
++		}
++	}
++
++	// A marker past the retention is ignored, even before the sweep removes it.
++	old := &fakeMarkers{at: map[string]int64{victim: now - int64((91*24*time.Hour)/time.Second)}}
++	if got := serve(t, old, mintJWT("jwt-secret", "x:4242", 1)); got != http.StatusOK {
++		t.Errorf("91-day marker obeyed: %d", got)
++	}
++	recent := &fakeMarkers{at: map[string]int64{victim: now - int64((89*24*time.Hour)/time.Second)}}
++	if got := serve(t, recent, mintJWT("jwt-secret", "x:4242", 1)); got != http.StatusUnauthorized {
++		t.Errorf("89-day marker ignored: %d", got)
++	}
++
++	// Fails closed when the marker cannot be read.
++	broken := &fakeMarkers{err: errors.New("dynamo down")}
++	if got := serve(t, broken, mintJWT("jwt-secret", "x:4242", now)); got != http.StatusInternalServerError {
++		t.Errorf("unreadable marker: %d, want 500", got)
++	}
++	// No marker reader in the context: fails closed too.
++	if got := serve(t, "not a datastore", mintJWT("jwt-secret", "x:4242", now)); got != http.StatusInternalServerError {
++		t.Errorf("no reader: %d, want 500", got)
++	}
++}
++
++// Brave-style tokens pass without a marker read.
++func TestNGPUnitDeletedAccountBraveTokenPasses(t *testing.T) {
++	t.Setenv("SYNC_JWT_SECRET", "jwt-secret")
++	token, _, _, err := authtest.GenerateToken(time.Now().UnixMilli())
++	if err != nil {
++		t.Fatal(err)
++	}
++	db := &fakeMarkers{err: errors.New("must not be read")}
++	if got := serve(t, db, token); got != http.StatusOK {
++		t.Fatalf("brave token: %d, want 200", got)
++	}
++	if db.reads != 0 {
++		t.Fatalf("marker read for a brave token")
++	}
++}
++
++func TestNGPUnitRetentionIsNinetyDays(t *testing.T) {
++	if datastore.DeletionMarkerRetention != 90*24*time.Hour {
++		t.Fatalf("retention %v; the privacy page publishes 90 days", datastore.DeletionMarkerRetention)
++	}
++	now := time.Unix(1_800_000_000, 0)
++	day := int64(24 * 60 * 60)
++	if datastore.DeletionMarkerExpired(now.Unix()-89*day, now) {
++		t.Error("89-day marker expired")
++	}
++	if !datastore.DeletionMarkerExpired(now.Unix()-91*day, now) {
++		t.Error("91-day marker kept")
++	}
++}
+diff --git a/ngpadmin/ngpadmin.go b/ngpadmin/ngpadmin.go
+new file mode 100644
+index 0000000..d353a86
+--- /dev/null
++++ b/ngpadmin/ngpadmin.go
+@@ -0,0 +1,237 @@
++// Package ngpadmin is ngp-sync's admin endpoint for account deletion
++// (gosync/0002-ngp-account-delete.patch, ADR 0008). It listens on its own port
++// (SYNC_ADMIN_ADDR, default :8296), which compose never publishes and Caddy
++// never proxies, and needs its own secret, SYNC_ADMIN_SECRET. go-sync stays
++// the only writer of its table: identity asks, go-sync deletes.
++//
++//	POST /admin/account/delete
++//	Authorization: Bearer <SYNC_ADMIN_SECRET>
++//	{"account_id":"x:<xid>"}
++package ngpadmin
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/cache"
++)
++
++const (
++	// DefaultAddr is where the admin listener binds when SYNC_ADMIN_ADDR is unset.
++	DefaultAddr = ":8296"
++	// DeletePath is the one route the admin listener serves.
++	DeletePath = "/admin/account/delete"
++	// SweepInterval is how often old deletion markers are swept.
++	SweepInterval = time.Hour
++
++	maxBodyBytes = 1024
++	callTimeout  = 25 * time.Second
++
++	// The two interim item-count types command.go keeps in Redis.
++	interimNormal  = "normal"
++	interimHistory = "history"
++)
++
++// Store is what a wipe needs from the datastore. *datastore.Dynamo implements it.
++type Store interface {
++	PutDeletionMarker(ctx context.Context, clientID string, deletedAt int64) error
++	WipeClient(ctx context.Context, clientID string) (int, []int, error)
++	SweepDeletionMarkers(ctx context.Context, now time.Time) (int, error)
++}
++
++// SecretFromEnv returns SYNC_ADMIN_SECRET when the admin endpoint may run, and
++// otherwise nil and the reason it may not: unset, or the same as
++// SYNC_JWT_SECRET (the admin secret must never mint or verify a sync token).
++func SecretFromEnv() ([]byte, string) {
++	s := os.Getenv("SYNC_ADMIN_SECRET")
++	switch {
++	case s == "":
++		return nil, "SYNC_ADMIN_SECRET is not set"
++	case s == os.Getenv("SYNC_JWT_SECRET"):
++		return nil, "SYNC_ADMIN_SECRET equals SYNC_JWT_SECRET"
++	}
++	return []byte(s), ""
++}
++
++// NewHandler returns the admin router, or nil and the reason when the secret
++// does not allow one (see SecretFromEnv).
++func NewHandler(store Store, c *cache.Cache, now func() time.Time) (http.Handler, string) {
++	secret, reason := SecretFromEnv()
++	if secret == nil {
++		return nil, reason
++	}
++	h := &handler{secretSum: sha256.Sum256(secret), store: store, cache: c, now: now}
++	mux := http.NewServeMux()
++	mux.Handle(DeletePath, h)
++	return mux, ""
++}
++
++type handler struct {
++	secretSum [sha256.Size]byte
++	store     Store
++	cache     *cache.Cache
++	now       func() time.Time
++}
++
++// authorized compares the bearer secret in constant time; hashing both sides
++// first keeps the comparison independent of the secret's length.
++func (h *handler) authorized(r *http.Request) bool {
++	const prefix = "Bearer "
++	v := r.Header.Get("Authorization")
++	if !strings.HasPrefix(v, prefix) {
++		return false
++	}
++	got := sha256.Sum256([]byte(strings.TrimPrefix(v, prefix)))
++	return hmac.Equal(got[:], h.secretSum[:])
++}
++
++func writeJSON(w http.ResponseWriter, code int, v any) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(code)
++	_ = json.NewEncoder(w).Encode(v)
++}
++
++func writeError(w http.ResponseWriter, code int) {
++	writeJSON(w, code, map[string]string{"error": http.StatusText(code)})
++}
++
++func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	if r.Method != http.MethodPost {
++		w.Header().Set("Allow", http.MethodPost)
++		writeError(w, http.StatusMethodNotAllowed)
++		return
++	}
++	if !h.authorized(r) {
++		writeError(w, http.StatusUnauthorized)
++		return
++	}
++	var in struct {
++		AccountID string `json:"account_id"`
++	}
++	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
++	if err := dec.Decode(&in); err != nil || !auth.ValidAccountID(in.AccountID) {
++		writeError(w, http.StatusBadRequest)
++		return
++	}
++
++	ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
++	defer cancel()
++	clientID := auth.ClientIDForAccount(in.AccountID)
++	deletedAt := h.now().Unix()
++	deleted, err := h.wipe(ctx, clientID, deletedAt)
++	if err != nil {
++		// The ClientID only: never the request body or the X id.
++		log.Error().Err(err).Str("clientID", clientID).Msg("ngp account delete failed")
++		writeError(w, http.StatusInternalServerError)
++		return
++	}
++	log.Info().Str("clientID", clientID).Int("deletedItems", deleted).Msg("ngp account deleted")
++
++	if n, err := h.store.SweepDeletionMarkers(ctx, h.now()); err != nil {
++		log.Error().Err(err).Msg("ngp deletion marker sweep failed")
++	} else if n > 0 {
++		log.Info().Int("removed", n).Msg("ngp deletion markers swept")
++	}
++
++	writeJSON(w, http.StatusOK, map[string]any{
++		"account_id":    in.AccountID,
++		"deleted_items": deleted,
++		"deleted_at":    deletedAt,
++	})
++}
++
++// wipe is one account deletion, in order: the marker first, so a token issued
++// before now is refused from here on; then every item of the partition; then
++// the account's cache keys.
++func (h *handler) wipe(ctx context.Context, clientID string, deletedAt int64) (int, error) {
++	if err := h.store.PutDeletionMarker(ctx, clientID, deletedAt); err != nil {
++		return 0, err
++	}
++	deleted, dataTypes, err := h.store.WipeClient(ctx, clientID)
++	if err != nil {
++		return deleted, err
++	}
++	if h.cache == nil {
++		return deleted, errors.New("no cache")
++	}
++	if err := h.cache.Del(ctx, CacheKeys(h.cache, clientID, dataTypes)...); err != nil {
++		return deleted, err
++	}
++	return deleted, nil
++}
++
++// CacheKeys is every Redis key go-sync keeps for clientID: the type-mtime key
++// of each data type it had, and the two interim item counts.
++func CacheKeys(c *cache.Cache, clientID string, dataTypes []int) []string {
++	keys := []string{
++		cache.GetInterimCountKey(clientID, interimNormal),
++		cache.GetInterimCountKey(clientID, interimHistory),
++	}
++	for _, dt := range dataTypes {
++		keys = append(keys, c.GetTypeMtimeKey(clientID, dt))
++	}
++	return keys
++}
++
++// Start runs the admin listener and the hourly marker sweep, when
++// SYNC_ADMIN_SECRET allows. Otherwise it logs why and returns: sync is served
++// as before, with no admin port.
++func Start(ctx context.Context, store Store, c *cache.Cache) {
++	h, reason := NewHandler(store, c, time.Now)
++	if h == nil {
++		log.Warn().Str("reason", reason).Msg("ngp admin endpoint disabled")
++		return
++	}
++	addr := os.Getenv("SYNC_ADMIN_ADDR")
++	if addr == "" {
++		addr = DefaultAddr
++	}
++	go sweepLoop(ctx, store)
++	srv := &http.Server{
++		Addr:              addr,
++		Handler:           h,
++		ReadHeaderTimeout: 10 * time.Second,
++		ReadTimeout:       10 * time.Second,
++		WriteTimeout:      30 * time.Second,
++	}
++	go func() {
++		log.Info().Str("addr", addr).Msg("ngp admin endpoint listening")
++		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
++			log.Error().Err(err).Msg("ngp admin endpoint stopped")
++		}
++	}()
++}
++
++func sweepLoop(ctx context.Context, store Store) {
++	sweep := func() {
++		sctx, cancel := context.WithTimeout(ctx, time.Minute)
++		defer cancel()
++		if n, err := store.SweepDeletionMarkers(sctx, time.Now()); err != nil {
++			log.Error().Err(err).Msg("ngp deletion marker sweep failed")
++		} else if n > 0 {
++			log.Info().Int("removed", n).Msg("ngp deletion markers swept")
++		}
++	}
++	sweep()
++	t := time.NewTicker(SweepInterval)
++	defer t.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-t.C:
++			sweep()
++		}
++	}
++}
+diff --git a/ngpadmin/ngpadmin_integration_test.go b/ngpadmin/ngpadmin_integration_test.go
+new file mode 100644
+index 0000000..3e5598c
+--- /dev/null
++++ b/ngpadmin/ngpadmin_integration_test.go
+@@ -0,0 +1,409 @@
++package ngpadmin_test
++
++// Account deletion against DynamoDB and Redis, like go-sync's own suites:
++// docker compose --profile test run --rm gosync-test (ngp-sync repository).
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"regexp"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/aws/aws-sdk-go-v2/aws"
++	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/expression"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
++	"github.com/stretchr/testify/suite"
++	"google.golang.org/protobuf/proto"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/cache"
++	"github.com/brave/go-sync/controller"
++	"github.com/brave/go-sync/datastore"
++	"github.com/brave/go-sync/datastore/datastoretest"
++	"github.com/brave/go-sync/ngpadmin"
++	"github.com/brave/go-sync/schema/protobuf/sync_pb"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++const (
++	jwtSecret   = "ngp-test-jwt-secret"
++	adminSecret = "ngp-test-admin-secret"
++	bookmarks   = int32(32904)
++	nigori      = int32(47745)
++)
++
++type AccountDeleteSuite struct {
++	suite.Suite
++	dynamo *datastore.Dynamo
++	cache  *cache.Cache
++	admin  http.Handler
++	sync   http.Handler
++}
++
++func TestAccountDeleteSuite(t *testing.T) {
++	suite.Run(t, new(AccountDeleteSuite))
++}
++
++func (s *AccountDeleteSuite) SetupSuite() {
++	datastore.Table = "client-entity-test-ngp-delete" //nolint:reassign // acceptable for tests
++	var err error
++	s.dynamo, err = datastore.NewDynamo()
++	s.Require().NoError(err)
++	s.cache = cache.NewCache(cache.NewRedisClient())
++	s.sync = controller.SyncRouter(s.cache, s.dynamo)
++}
++
++func (s *AccountDeleteSuite) SetupTest() {
++	s.T().Setenv("SYNC_JWT_SECRET", jwtSecret)
++	s.T().Setenv("SYNC_ADMIN_SECRET", adminSecret)
++	s.Require().NoError(datastoretest.ResetTable(s.dynamo))
++	var reason string
++	s.admin, reason = ngpadmin.NewHandler(s.dynamo, s.cache, time.Now)
++	s.Require().NotNil(s.admin, reason)
++}
++
++func (s *AccountDeleteSuite) TearDownTest() {
++	s.Require().NoError(datastoretest.DeleteTable(s.dynamo))
++	s.Require().NoError(s.cache.FlushAll(context.Background()))
++}
++
++func mint(sub string, iat int64) string {
++	enc := base64.RawURLEncoding
++	h := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
++	p := enc.EncodeToString([]byte(fmt.Sprintf(`{"iss":"t","sub":%q,"aud":"ngp-sync","iat":%d,"exp":%d}`,
++		sub, iat, time.Now().Add(time.Hour).Unix())))
++	mac := hmac.New(sha256.New, []byte(jwtSecret))
++	mac.Write([]byte(h + "." + p))
++	return h + "." + p + "." + enc.EncodeToString(mac.Sum(nil))
++}
++
++// command sends one sync message through SyncRouter, with the datastore in
++// the context as the server's base context puts it.
++func (s *AccountDeleteSuite) command(token string, msg *sync_pb.ClientToServerMessage) (int, *sync_pb.ClientToServerResponse) {
++	body, err := proto.Marshal(msg)
++	s.Require().NoError(err)
++	ctx := context.WithValue(context.Background(), syncContext.ContextKeyDatastore, s.dynamo)
++	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/command/", bytes.NewReader(body))
++	req.Header.Set("Authorization", "Bearer "+token)
++	rec := httptest.NewRecorder()
++	s.sync.ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		return rec.Code, nil
++	}
++	rsp := &sync_pb.ClientToServerResponse{}
++	s.Require().NoError(proto.Unmarshal(rec.Body.Bytes(), rsp))
++	return rec.Code, rsp
++}
++
++func specifics(dataType int32) *sync_pb.EntitySpecifics {
++	if dataType == nigori {
++		return &sync_pb.EntitySpecifics{SpecificsVariant: &sync_pb.EntitySpecifics_Nigori{Nigori: &sync_pb.NigoriSpecifics{}}}
++	}
++	return &sync_pb.EntitySpecifics{SpecificsVariant: &sync_pb.EntitySpecifics_Bookmark{Bookmark: &sync_pb.BookmarkSpecifics{}}}
++}
++
++func commitMsg(ids ...string) *sync_pb.ClientToServerMessage {
++	var entries []*sync_pb.SyncEntity
++	for i, id := range ids {
++		dt := bookmarks
++		if i%2 == 1 {
++			dt = nigori
++		}
++		entries = append(entries, &sync_pb.SyncEntity{
++			IdString:  aws.String(id),
++			Name:      aws.String(id),
++			Version:   aws.Int64(0),
++			Deleted:   aws.Bool(false),
++			Folder:    aws.Bool(false),
++			Specifics: specifics(dt),
++		})
++	}
++	contents := sync_pb.ClientToServerMessage_COMMIT
++	return &sync_pb.ClientToServerMessage{
++		MessageContents: &contents,
++		Commit:          &sync_pb.CommitMessage{Entries: entries, CacheGuid: aws.String("ngp-test-cache-guid")},
++	}
++}
++
++func getUpdatesMsg(origin sync_pb.SyncEnums_GetUpdatesOrigin) *sync_pb.ClientToServerMessage {
++	contents := sync_pb.ClientToServerMessage_GET_UPDATES
++	return &sync_pb.ClientToServerMessage{
++		MessageContents: &contents,
++		GetUpdates: &sync_pb.GetUpdatesMessage{
++			FetchFolders: aws.Bool(true),
++			FromProgressMarker: []*sync_pb.DataTypeProgressMarker{
++				{DataTypeId: aws.Int32(nigori)}, {DataTypeId: aws.Int32(bookmarks)},
++			},
++			GetUpdatesOrigin: &origin,
++		},
++	}
++}
++
++// seed gives the account entities of two data types, Server# tags (from a
++// NEW_CLIENT GetUpdates), a Client# tag, an item count, and cache keys. It
++// returns the server IDs of the committed entities.
++func (s *AccountDeleteSuite) seed(account string, iat int64) []string {
++	tok := mint(account, iat)
++	code, rsp := s.command(tok, getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().Nil(rsp.ErrorCode)
++
++	code, rsp = s.command(tok, commitMsg(account+"-b1", account+"-n1", account+"-b2"))
++	s.Require().Equal(http.StatusOK, code)
++	var ids []string
++	for _, e := range rsp.Commit.Entryresponse {
++		s.Require().Equal(sync_pb.CommitResponse_SUCCESS, *e.ResponseType)
++		ids = append(ids, *e.IdString)
++	}
++
++	clientID := auth.ClientIDForAccount(account)
++	_, err := s.dynamo.PutItem(context.Background(), &dynamodb.PutItemInput{
++		TableName: aws.String(datastore.Table),
++		Item: map[string]types.AttributeValue{
++			"ClientID": &types.AttributeValueMemberS{Value: clientID},
++			"ID":       &types.AttributeValueMemberS{Value: "Client#ngp-test-tag"},
++		},
++	})
++	s.Require().NoError(err)
++	ctx := context.Background()
++	_, err = s.cache.AdjustInterimCount(ctx, clientID, "normal", false)
++	s.Require().NoError(err)
++	_, err = s.cache.AdjustInterimCount(ctx, clientID, "history", false)
++	s.Require().NoError(err)
++	s.cache.SetTypeMtime(ctx, clientID, int(bookmarks), time.Now().UnixMilli())
++	s.cache.SetTypeMtime(ctx, clientID, int(nigori), time.Now().UnixMilli())
++	return ids
++}
++
++// partition returns the IDs of every item under clientID.
++func (s *AccountDeleteSuite) partition(clientID string) []string {
++	keyCond := expression.KeyEqual(expression.Key("ClientID"), expression.Value(clientID))
++	expr, err := expression.NewBuilder().WithKeyCondition(keyCond).Build()
++	s.Require().NoError(err)
++	out, err := s.dynamo.Query(context.Background(), &dynamodb.QueryInput{
++		TableName:                 aws.String(datastore.Table),
++		KeyConditionExpression:    expr.KeyCondition(),
++		ExpressionAttributeNames:  expr.Names(),
++		ExpressionAttributeValues: expr.Values(),
++		ConsistentRead:            aws.Bool(true),
++	})
++	s.Require().NoError(err)
++	var ids []string
++	for _, item := range out.Items {
++		ids = append(ids, item["ID"].(*types.AttributeValueMemberS).Value)
++	}
++	return ids
++}
++
++func (s *AccountDeleteSuite) del(authz, body string) *httptest.ResponseRecorder {
++	req := httptest.NewRequest(http.MethodPost, ngpadmin.DeletePath, strings.NewReader(body))
++	if authz != "" {
++		req.Header.Set("Authorization", authz)
++	}
++	rec := httptest.NewRecorder()
++	s.admin.ServeHTTP(rec, req)
++	return rec
++}
++
++func (s *AccountDeleteSuite) deleteAccount(account string) int64 {
++	rec := s.del("Bearer "+adminSecret, `{"account_id":"`+account+`"}`)
++	s.Require().Equal(http.StatusOK, rec.Code, rec.Body.String())
++	var out struct {
++		DeletedAt int64 `json:"deleted_at"`
++	}
++	s.Require().NoError(json.Unmarshal(rec.Body.Bytes(), &out))
++	return out.DeletedAt
++}
++
++func hasPrefix(ids []string, prefix string) bool {
++	for _, id := range ids {
++		if strings.HasPrefix(id, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
++// 1, 2: without the secret, or with a bad account id, nothing is deleted.
++func (s *AccountDeleteSuite) TestRefusedRequestsDeleteNothing() {
++	s.seed("x:4242", time.Now().Unix()-100)
++	clientID := auth.ClientIDForAccount("x:4242")
++	before := s.partition(clientID)
++	s.Require().NotEmpty(before)
++
++	for _, a := range []string{"", "Bearer wrong", "Bearer " + jwtSecret} {
++		s.Equal(http.StatusUnauthorized, s.del(a, `{"account_id":"x:4242"}`).Code)
++	}
++	for _, b := range []string{`{"account_id":""}`, `{}`, `{"account_id":"x:"}`, `{"account_id":"x:../a"}`,
++		`{"account_id":"x:4242","pad":"` + strings.Repeat("a", 2048) + `"}`} {
++		s.Equal(http.StatusBadRequest, s.del("Bearer "+adminSecret, b).Code, b)
++	}
++	s.ElementsMatch(before, s.partition(clientID))
++	_, found, err := s.dynamo.GetDeletionMarker(context.Background(), clientID)
++	s.Require().NoError(err)
++	s.False(found)
++}
++
++// 3, 5, 8: one account's items and cache keys go; the other's stay and sync.
++func (s *AccountDeleteSuite) TestDeletesOnlyTheTarget() {
++	iat := time.Now().Unix() - 100
++	s.seed("x:4242", iat)
++	otherIDs := s.seed("x:7", iat)
++	victim := auth.ClientIDForAccount("x:4242")
++	other := auth.ClientIDForAccount("x:7")
++
++	before := s.partition(victim)
++	s.True(hasPrefix(before, "Server#"), "seed made no Server# tags: %v", before)
++	s.True(hasPrefix(before, "Client#"), "seed made no Client# tag: %v", before)
++	s.Contains(before, victim, "seed made no item count")
++	otherBefore := s.partition(other)
++	keys := ngpadmin.CacheKeys(s.cache, victim, []int{int(bookmarks), int(nigori)})
++	for _, k := range keys {
++		v, err := s.cache.Get(context.Background(), k, false)
++		s.Require().NoError(err)
++		s.NotEmpty(v, "seed did not set %s", k)
++	}
++
++	s.deleteAccount("x:4242")
++
++	s.Empty(s.partition(victim))
++	s.ElementsMatch(otherBefore, s.partition(other))
++	for _, k := range keys {
++		v, err := s.cache.Get(context.Background(), k, false)
++		s.Require().NoError(err)
++		s.Empty(v, "cache key %s survived", k)
++	}
++	for _, k := range ngpadmin.CacheKeys(s.cache, other, []int{int(bookmarks), int(nigori)}) {
++		v, _ := s.cache.Get(context.Background(), k, false)
++		s.NotEmpty(v, "other account's cache key %s gone", k)
++	}
++
++	// 8: the other account still syncs its own entities.
++	code, rsp := s.command(mint("x:7", iat), getUpdatesMsg(sync_pb.SyncEnums_GU_TRIGGER))
++	s.Require().Equal(http.StatusOK, code)
++	var got []string
++	for _, e := range rsp.GetUpdates.Entries {
++		got = append(got, *e.IdString)
++	}
++	for _, id := range otherIDs {
++		s.Contains(got, id)
++	}
++}
++
++// 4: a disabled_chain marker goes with the partition; a new sign-in syncs.
++func (s *AccountDeleteSuite) TestDisabledChainIsCleared() {
++	clientID := auth.ClientIDForAccount("x:4242")
++	s.Require().NoError(s.dynamo.DisableSyncChain(context.Background(), clientID))
++	code, rsp := s.command(mint("x:4242", time.Now().Unix()-100), getUpdatesMsg(sync_pb.SyncEnums_GU_TRIGGER))
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().NotNil(rsp.ErrorCode)
++	s.Equal(sync_pb.SyncEnums_DISABLED_BY_ADMIN, *rsp.ErrorCode)
++
++	deletedAt := s.deleteAccount("x:4242")
++	s.Empty(s.partition(clientID))
++
++	code, rsp = s.command(mint("x:4242", deletedAt+1), getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
++	s.Require().Equal(http.StatusOK, code)
++	s.Nil(rsp.ErrorCode)
++}
++
++// 6, 7: an old token is refused and writes nothing; a new sign-up syncs from empty.
++func (s *AccountDeleteSuite) TestOldTokenRefusedNewSignUpEmpty() {
++	oldIat := time.Now().Unix() - 100
++	oldIDs := s.seed("x:4242", oldIat)
++	clientID := auth.ClientIDForAccount("x:4242")
++	deletedAt := s.deleteAccount("x:4242")
++
++	old := mint("x:4242", oldIat)
++	code, _ := s.command(old, commitMsg("x:4242-reupload"))
++	s.Equal(http.StatusUnauthorized, code)
++	code, _ = s.command(old, getUpdatesMsg(sync_pb.SyncEnums_GU_TRIGGER))
++	s.Equal(http.StatusUnauthorized, code)
++	s.Empty(s.partition(clientID), "a refused commit wrote")
++
++	fresh := mint("x:4242", deletedAt+1)
++	code, rsp := s.command(fresh, getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
++	s.Require().Equal(http.StatusOK, code)
++	s.Nil(rsp.ErrorCode)
++	for _, e := range rsp.GetUpdates.Entries {
++		s.NotContains(oldIDs, *e.IdString, "old entity came back")
++	}
++	code, rsp = s.command(fresh, commitMsg("x:4242-new"))
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().Len(rsp.Commit.Entryresponse, 1)
++	s.Equal(sync_pb.CommitResponse_SUCCESS, *rsp.Commit.Entryresponse[0].ResponseType)
++}
++
++// 9: the sweep removes a 91-day marker and keeps an 89-day one; once swept,
++// the check passes any token.
++func (s *AccountDeleteSuite) TestSweep() {
++	ctx := context.Background()
++	now := time.Now()
++	day := int64(24 * 60 * 60)
++	oldClient := auth.ClientIDForAccount("x:91")
++	newClient := auth.ClientIDForAccount("x:89")
++	s.Require().NoError(s.dynamo.PutDeletionMarker(ctx, oldClient, now.Unix()-91*day))
++	s.Require().NoError(s.dynamo.PutDeletionMarker(ctx, newClient, now.Unix()-89*day))
++
++	removed, err := s.dynamo.SweepDeletionMarkers(ctx, now)
++	s.Require().NoError(err)
++	s.Equal(1, removed)
++	_, found, err := s.dynamo.GetDeletionMarker(ctx, oldClient)
++	s.Require().NoError(err)
++	s.False(found)
++	_, found, err = s.dynamo.GetDeletionMarker(ctx, newClient)
++	s.Require().NoError(err)
++	s.True(found)
++
++	code, _ := s.command(mint("x:91", 1), getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
++	s.Equal(http.StatusOK, code)
++	code, _ = s.command(mint("x:89", 1), getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
++	s.Equal(http.StatusUnauthorized, code)
++}
++
++// 11: deleting twice answers 200 both times.
++func (s *AccountDeleteSuite) TestDeleteTwice() {
++	s.seed("x:4242", time.Now().Unix()-100)
++	s.deleteAccount("x:4242")
++	s.deleteAccount("x:4242")
++	s.Empty(s.partition(auth.ClientIDForAccount("x:4242")))
++}
++
++// 12, 13: the marker holds exactly ClientID, ID and DeletedAt; its ID is the
++// 64-hex ClientID, and the account id appears nowhere in it.
++func (s *AccountDeleteSuite) TestMarkerHoldsOnlyTheHashAndTime() {
++	s.seed("x:4242", time.Now().Unix()-100)
++	deletedAt := s.deleteAccount("x:4242")
++	out, err := s.dynamo.GetItem(context.Background(), &dynamodb.GetItemInput{
++		TableName: aws.String(datastore.Table),
++		Key: map[string]types.AttributeValue{
++			"ClientID": &types.AttributeValueMemberS{Value: datastore.DeletedAccountsPartition},
++			"ID":       &types.AttributeValueMemberS{Value: auth.ClientIDForAccount("x:4242")},
++		},
++		ConsistentRead: aws.Bool(true),
++	})
++	s.Require().NoError(err)
++	s.Require().Len(out.Item, 3, "marker attributes: %v", out.Item)
++	s.Contains(out.Item, "ClientID")
++	s.Contains(out.Item, "ID")
++	s.Contains(out.Item, "DeletedAt")
++	id := out.Item["ID"].(*types.AttributeValueMemberS).Value
++	s.Regexp(regexp.MustCompile(`^[0-9a-f]{64}$`), id)
++	s.Equal(fmt.Sprint(deletedAt), out.Item["DeletedAt"].(*types.AttributeValueMemberN).Value)
++	for name, v := range out.Item {
++		if sv, ok := v.(*types.AttributeValueMemberS); ok {
++			s.NotContains(sv.Value, "x:", name)
++			s.NotContains(sv.Value, "4242", name)
++		}
++	}
++}
+diff --git a/ngpadmin/ngpadmin_unit_test.go b/ngpadmin/ngpadmin_unit_test.go
+new file mode 100644
+index 0000000..45a7433
+--- /dev/null
++++ b/ngpadmin/ngpadmin_unit_test.go
+@@ -0,0 +1,210 @@
++package ngpadmin
++
++// Unit tests that need no DynamoDB or Redis: method, secret and body checks,
++// the order of a wipe, and when the handler is built at all. The DynamoDB and
++// Redis suite is ngpadmin_integration_test.go.
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/cache"
++)
++
++const unitSecret = "admin-secret-for-tests"
++
++type fakeStore struct {
++	calls     []string
++	failWipe  bool
++	dataTypes []int
++}
++
++func (f *fakeStore) PutDeletionMarker(_ context.Context, clientID string, _ int64) error {
++	f.calls = append(f.calls, "marker:"+clientID)
++	return nil
++}
++
++func (f *fakeStore) WipeClient(_ context.Context, clientID string) (int, []int, error) {
++	f.calls = append(f.calls, "wipe:"+clientID)
++	if f.failWipe {
++		return 0, nil, errors.New("dynamo down")
++	}
++	return 7, f.dataTypes, nil
++}
++
++func (f *fakeStore) SweepDeletionMarkers(context.Context, time.Time) (int, error) {
++	f.calls = append(f.calls, "sweep")
++	return 0, nil
++}
++
++type fakeRedis struct{ deleted []string }
++
++func (r *fakeRedis) Set(context.Context, string, string, time.Duration) error { return nil }
++func (r *fakeRedis) Incr(context.Context, string, bool) (int, error)          { return 0, nil }
++func (r *fakeRedis) Get(context.Context, string, bool) (string, error)        { return "", nil }
++func (r *fakeRedis) FlushAll(context.Context) error                           { return nil }
++func (r *fakeRedis) Del(_ context.Context, keys ...string) error {
++	r.deleted = append(r.deleted, keys...)
++	return nil
++}
++
++func newUnitHandler(t *testing.T) (http.Handler, *fakeStore, *fakeRedis) {
++	t.Helper()
++	t.Setenv("SYNC_JWT_SECRET", "jwt-secret")
++	t.Setenv("SYNC_ADMIN_SECRET", unitSecret)
++	store := &fakeStore{dataTypes: []int{32904, 47745}}
++	redis := &fakeRedis{}
++	h, reason := NewHandler(store, cache.NewCache(redis), func() time.Time { return time.Unix(1_800_000_000, 0) })
++	if h == nil {
++		t.Fatalf("handler not built: %s", reason)
++	}
++	return h, store, redis
++}
++
++func post(h http.Handler, auth, body string) *httptest.ResponseRecorder {
++	req := httptest.NewRequest(http.MethodPost, DeletePath, strings.NewReader(body))
++	if auth != "" {
++		req.Header.Set("Authorization", auth)
++	}
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	return rec
++}
++
++func TestNGPUnitMethodAndSecret(t *testing.T) {
++	h, store, _ := newUnitHandler(t)
++	body := `{"account_id":"x:4242"}`
++
++	req := httptest.NewRequest(http.MethodGet, DeletePath, nil)
++	req.Header.Set("Authorization", "Bearer "+unitSecret)
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	if rec.Code != http.StatusMethodNotAllowed {
++		t.Errorf("GET: %d, want 405", rec.Code)
++	}
++
++	for name, a := range map[string]string{
++		"no header":      "",
++		"wrong secret":   "Bearer not-the-secret",
++		"jwt secret":     "Bearer jwt-secret",
++		"not bearer":     unitSecret,
++		"secret prefix":  "Bearer " + unitSecret[:5],
++		"secret+suffix":  "Bearer " + unitSecret + "x",
++		"basic":          "Basic " + unitSecret,
++		"lower-case key": "bearer " + unitSecret,
++	} {
++		if rec := post(h, a, body); rec.Code != http.StatusUnauthorized {
++			t.Errorf("%s: %d, want 401", name, rec.Code)
++		}
++	}
++	if len(store.calls) != 0 {
++		t.Fatalf("store touched without the secret: %v", store.calls)
++	}
++}
++
++func TestNGPUnitBadAccountIDs(t *testing.T) {
++	h, store, _ := newUnitHandler(t)
++	bad := []string{
++		``,
++		`{}`,
++		`{"account_id":""}`,
++		`{"account_id":"x:"}`,
++		`{"account_id":"x:../a"}`,
++		`{"account_id":"4242"}`,
++		`{"account_id":"y:4242"}`,
++		`{"account_id":"x:42 42"}`,
++		`{"account_id":"x:` + strings.Repeat("1", 65) + `"}`,
++		`{"account_id":["x:4242"]}`,
++		`not json`,
++		`{"account_id":"x:4242","pad":"` + strings.Repeat("a", 2048) + `"}`,
++	}
++	for _, b := range bad {
++		if rec := post(h, "Bearer "+unitSecret, b); rec.Code != http.StatusBadRequest {
++			t.Errorf("body %.40q: %d, want 400", b, rec.Code)
++		}
++	}
++	if len(store.calls) != 0 {
++		t.Fatalf("store touched for a bad request: %v", store.calls)
++	}
++}
++
++func TestNGPUnitWipeOrderAndAnswer(t *testing.T) {
++	h, store, redis := newUnitHandler(t)
++	clientID := auth.ClientIDForAccount("x:4242")
++	for i := range 2 { // deleting twice answers 200 both times
++		store.calls, redis.deleted = nil, nil
++		rec := post(h, "Bearer "+unitSecret, `{"account_id":"x:4242"}`)
++		if rec.Code != http.StatusOK {
++			t.Fatalf("call %d: %d, want 200: %s", i, rec.Code, rec.Body)
++		}
++		want := []string{"marker:" + clientID, "wipe:" + clientID, "sweep"}
++		if !slices.Equal(store.calls, want) {
++			t.Fatalf("call %d: store calls %v, want %v", i, store.calls, want)
++		}
++		var out struct {
++			AccountID    string `json:"account_id"`
++			DeletedItems int    `json:"deleted_items"`
++			DeletedAt    int64  `json:"deleted_at"`
++		}
++		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
++			t.Fatal(err)
++		}
++		if out.AccountID != "x:4242" || out.DeletedItems != 7 || out.DeletedAt != 1_800_000_000 {
++			t.Fatalf("answer %+v", out)
++		}
++		wantKeys := []string{
++			clientID + "#interim_normal", clientID + "#interim_history",
++			clientID + "#32904", clientID + "#47745",
++		}
++		if !slices.Equal(redis.deleted, wantKeys) {
++			t.Fatalf("cache keys deleted %v, want %v", redis.deleted, wantKeys)
++		}
++	}
++}
++
++func TestNGPUnitStoreFailureIs500(t *testing.T) {
++	h, store, redis := newUnitHandler(t)
++	store.failWipe = true
++	if rec := post(h, "Bearer "+unitSecret, `{"account_id":"x:4242"}`); rec.Code != http.StatusInternalServerError {
++		t.Fatalf("%d, want 500", rec.Code)
++	}
++	if len(redis.deleted) != 0 {
++		t.Fatalf("cache cleared after a failed wipe: %v", redis.deleted)
++	}
++}
++
++// With SYNC_ADMIN_SECRET unset, or equal to SYNC_JWT_SECRET, no handler is built.
++func TestNGPUnitHandlerNeedsItsOwnSecret(t *testing.T) {
++	t.Setenv("SYNC_JWT_SECRET", "same")
++	for name, s := range map[string]string{"unset": "", "same as jwt": "same"} {
++		t.Setenv("SYNC_ADMIN_SECRET", s)
++		if h, reason := NewHandler(&fakeStore{}, cache.NewCache(&fakeRedis{}), time.Now); h != nil || reason == "" {
++			t.Errorf("%s: handler built (reason %q)", name, reason)
++		}
++	}
++}
++
++// Only the one route is served.
++func TestNGPUnitOnlyTheDeleteRoute(t *testing.T) {
++	h, store, _ := newUnitHandler(t)
++	for _, p := range []string{"/", "/admin", "/v2/command/", "/admin/account/delete/x"} {
++		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"account_id":"x:4242"}`))
++		req.Header.Set("Authorization", "Bearer "+unitSecret)
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		if rec.Code != http.StatusNotFound {
++			t.Errorf("%s: %d, want 404", p, rec.Code)
++		}
++	}
++	if len(store.calls) != 0 {
++		t.Fatalf("store touched: %v", store.calls)
++	}
++}
+diff --git a/server/ngp_admin.go b/server/ngp_admin.go
+new file mode 100644
+index 0000000..2026a91
+--- /dev/null
++++ b/server/ngp_admin.go
+@@ -0,0 +1,37 @@
++package server
++
++// ngp-sync: account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008).
++
++import (
++	"context"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/cache"
++	"github.com/brave/go-sync/datastore"
++	"github.com/brave/go-sync/ngpadmin"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++// startNGPAdmin starts the admin listener with the datastore and cache
++// setupRouter put in ctx. Without them, or without SYNC_ADMIN_SECRET, there
++// is no admin port and sync is served as before.
++func startNGPAdmin(ctx context.Context) {
++	db, ok := ctx.Value(syncContext.ContextKeyDatastore).(*datastore.Dynamo)
++	if !ok {
++		log.Warn().Msg("ngp admin endpoint disabled: no datastore")
++		return
++	}
++	var c *cache.Cache
++	switch v := ctx.Value(syncContext.ContextKeyCache).(type) {
++	case *cache.Cache:
++		c = v
++	case **cache.Cache:
++		c = *v
++	}
++	if c == nil {
++		log.Warn().Msg("ngp admin endpoint disabled: no cache")
++		return
++	}
++	ngpadmin.Start(ctx, db, c)
++}
+diff --git a/server/server.go b/server/server.go
+index 79ae070..6d5d626 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -127,6 +127,7 @@ func StartServer() {
+ 	subLog.Msg("Starting server")
+ 
+ 	serverCtx, r := setupRouter(serverCtx, logger)
++	startNGPAdmin(serverCtx) // ngp-sync: account deletion, on its own port
+ 
+ 	port := ":8295"
+ 	srv := http.Server{

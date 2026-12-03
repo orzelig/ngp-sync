@@ -198,7 +198,8 @@ func (a *App) recentLogin(r *http.Request) bool {
 // bearerClaims checks the request's Bearer access token the way go-sync does
 // (signature, expiry, audience). On failure it writes a 401 and returns false.
 // It does not check revocation: a removed device's access token works until it
-// expires.
+// expires. It does refuse a token whose account has no user record (deleted,
+// ADR 0008).
 func (a *App) bearerClaims(w http.ResponseWriter, r *http.Request) (*Claims, bool) {
 	const prefix = "Bearer "
 	h := r.Header.Get("Authorization")
@@ -213,6 +214,10 @@ func (a *App) bearerClaims(w http.ResponseWriter, r *http.Request) (*Claims, boo
 	}
 	if claims.Aud != jwtAudience {
 		jsonError(w, http.StatusUnauthorized, "wrong audience")
+		return nil, false
+	}
+	if _, ok := a.store.GetUser(strings.TrimPrefix(claims.Sub, "x:")); !ok {
+		jsonError(w, http.StatusUnauthorized, "unknown account")
 		return nil, false
 	}
 	return claims, true

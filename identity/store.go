@@ -174,6 +174,21 @@ func (s *Store) RevokeAllDevices(xid string) (int, error) {
 	return n, s.save()
 }
 
+// DeleteAccount removes the user record of xid and every refresh token issued
+// to it, in one save (Delete my account, account_delete.go). The next X login
+// of the same person makes a new user with a new join date.
+func (s *Store) DeleteAccount(xid string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.Data.Users, xid)
+	for hash, rt := range s.Data.RefreshTokens {
+		if rt.XID == xid {
+			delete(s.Data.RefreshTokens, hash)
+		}
+	}
+	return s.save()
+}
+
 func hashToken(tok string) string {
 	h := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(h[:])

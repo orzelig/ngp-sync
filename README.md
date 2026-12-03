@@ -42,7 +42,7 @@ never end-to-end encrypted.
 
 | Path             | What                                                                 |
 |------------------|----------------------------------------------------------------------|
-| `gosync/`        | `Dockerfile` + `0001-ngp-jwt-auth.patch` (applied at image build) + `table.json` |
+| `gosync/`        | `Dockerfile` + `0001-ngp-jwt-auth.patch` and `0002-ngp-account-delete.patch` (applied in order at image build) + `table.json` |
 | `identity/`      | the "Log in with X" identity service (Go, stdlib only)               |
 | `site/`          | the `ngp.one` static site — `index.html` (download + source + account links), `terms.html`, `privacy.html`, favicons, `robots.txt`, and `update/macos-arm64.json` (the signed update manifest) |
 | `caddy/`         | `Caddyfile` — reverse-proxies the two services and serves `site/`; sends `noindex` headers + a disallow-all `robots.txt` on all three hosts |
@@ -53,10 +53,15 @@ never end-to-end encrypted.
 ## Local quickstart
 
 ```sh
-cp .env.example .env            # set at least SYNC_JWT_SECRET (openssl rand -hex 32)
+cp .env.example .env            # set SYNC_JWT_SECRET and SYNC_ADMIN_SECRET (openssl rand -hex 32 each; they must differ)
 docker compose up -d --build    # first build compiles go-sync + identity
 curl http://localhost:8300/healthz
 ```
+
+go-sync's tests, with the ngp patches applied (including account deletion), run
+against their own in-memory DynamoDB and Redis:
+`docker compose --profile test run --rm gosync-test`. `make ci` does not cover
+them.
 
 Validate the sync server with stock Brave (same protocol, no Chromium patches
 needed): `./scripts/brave-test.sh a` and `./scripts/brave-test.sh b` — start a
@@ -83,6 +88,7 @@ refresh token + a short-lived access JWT.
 | `POST /account/revoke` | account page (session + origin + CSRF), form field `id` = the device ID (the refresh token's hash): removes that one device |
 | `GET /pair`         | static page for camera apps: "open NGP on your phone and scan this code there"; never reads or spends a code |
 | `GET /me`           | `Authorization: Bearer <jwt>` → `{handle, name, avatar}` (`name` is the handle for now) |
+| `GET /account/delete`, `POST /account/delete` | Delete my account: a confirmation page, then (session + origin + CSRF) revoke every device, have go-sync wipe the synced data via its admin endpoint on `gosync:8296`, and only then delete the account record and clear the session → `/account/deleted`. 502 if the wipe fails (the account stays, devices signed out, retry is safe); 503 without `SYNC_ADMIN_URL`/`SYNC_ADMIN_SECRET` (ADR 0008) |
 
 `ttl_days` (optional, clamped to 90) mints a long-lived access token — the
 browser patch reads one static token from a file and has no refresh loop yet.

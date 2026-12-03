@@ -133,10 +133,17 @@ func urlOrigin(raw string) string {
 
 // postAuth validates session + origin + CSRF for a state-changing POST and
 // returns the signed-in xid. On failure it writes the response and returns
-// ("", false).
+// ("", false). A session whose account has no user record (deleted, ADR 0008)
+// is no session: sessions are stateless and outlive the account, so another
+// browser's cookie must not act for it.
 func (a *App) postAuth(w http.ResponseWriter, r *http.Request) (string, bool) {
 	xid := a.sessionXID(r)
 	if xid == "" {
+		http.Redirect(w, r, "/login", http.StatusFound)
+		return "", false
+	}
+	if _, ok := a.store.GetUser(xid); !ok {
+		a.clearSession(w)
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return "", false
 	}

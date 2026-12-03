@@ -27,6 +27,10 @@ services:
       - TABLE_NAME=client-entity-dev      # must match gosync/table.json
       - REDIS_URL=redis:6379
       - SYNC_JWT_SECRET=${SYNC_JWT_SECRET:?set SYNC_JWT_SECRET in .env (openssl rand -hex 32)}
+      # Account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008): the
+      # admin endpoint listens on :8296 on the compose network only. Never
+      # publish 8296 and never proxy it: identity is its only caller.
+      - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
     ports:
       - "127.0.0.1:8295:8295"             # local access; Caddy proxies via the compose network
 
@@ -81,6 +85,9 @@ services:
       - X_CLIENT_SECRET=${X_CLIENT_SECRET:-}
       - SYNC_JWT_SECRET=${SYNC_JWT_SECRET:?set SYNC_JWT_SECRET in .env (openssl rand -hex 32)}
       - DEV_MODE=${DEV_MODE:-0}           # 1 enables POST /dev/seed — local testing only
+      # Delete my account calls go-sync's admin endpoint (ADR 0008).
+      - SYNC_ADMIN_URL=http://gosync:8296
+      - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
       # Read-only access to the sync DB so the account page can show item counts
       # (dynamodb-local runs -sharedDb; these creds only namespace, not gate).
       - AWS_ENDPOINT=http://dynamo:8000
@@ -115,6 +122,38 @@ services:
       - /var/lib/ngp-update:/srv/ngp/update:ro
       - caddy_data:/data
       - caddy_config:/config
+
+  # go-sync's tests with the ngp patches applied, including account deletion:
+  #   docker compose --profile test run --rm gosync-test
+  # They reset tables and flush Redis, so they get their own in-memory DynamoDB
+  # and Redis with no volumes, never the real dynamo or redis above.
+  gosync-test:
+    profiles: ["test"]
+    build:
+      context: ./gosync
+      target: builder
+      args:
+        GO_SYNC_REF: ${GO_SYNC_REF:-master}
+    depends_on:
+      - gosync-test-dynamo
+      - gosync-test-redis
+    environment:
+      - ENV=local
+      - AWS_ACCESS_KEY_ID=GOSYNC
+      - AWS_SECRET_ACCESS_KEY=GOSYNC
+      - AWS_REGION=us-west-2
+      - AWS_ENDPOINT=http://gosync-test-dynamo:8000
+      - REDIS_URL=gosync-test-redis:6379
+    command: ["go", "test", "-count=1", "./..."]
+
+  gosync-test-dynamo:
+    profiles: ["test"]
+    image: amazon/dynamodb-local:latest
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+
+  gosync-test-redis:
+    profiles: ["test"]
+    image: redis:6.2-alpine
 
 volumes:
   dynamo_data:
