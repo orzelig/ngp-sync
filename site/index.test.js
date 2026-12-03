@@ -359,14 +359,163 @@ test('contrast: every text token is at least 4.5:1 on the background and on each
   assert.ok(onAccent >= 4.5, `--ngp-bg on --ngp-accent is ${onAccent.toFixed(2)}:1`);
 });
 
-// ngp-sync#14: the privacy policy says what NGP Phone shares when it joins.
-test('privacy.html: says what NGP Phone shares when it joins the account', () => {
-  const src = fs.readFileSync(path.join(SITE, 'privacy.html'), 'utf8');
-  const item = [...src.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1].replace(/\s+/g, ' '))
-    .find((li) => li.includes('NGP Phone'));
-  assert.ok(item, 'a "What we collect" item names NGP Phone');
-  for (const phrase of ['device name', 'sign-in tokens', 'turn on sync on the phone',
-    'reads your synced data from sync.ngp.one', 'sends its device info']) {
-    assert.ok(item.includes(phrase), `the NGP Phone item says "${phrase}"`);
+// ---------------------------------------------------------------------------
+// The legal pages (ngp-sync#21, ADR 0007): Or-approved text, pinned by its key
+// sentences and section order. A wording change updates these tests with it.
+
+const read = (name) => fs.readFileSync(path.join(SITE, name), 'utf8');
+const LEGAL = ['privacy.html', 'terms.html', 'terms-previous.html'];
+
+const ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
+const textOf = (fragment) =>
+  fragment.replace(/<[^>]*>/g, ' ').replace(/&(?:amp|lt|gt|quot|#39);/g, (e) => ENTITIES[e])
+    .replace(/\s+/g, ' ').trim();
+
+// The visible text of a page's <main>, tags stripped and whitespace collapsed.
+function mainText(src) {
+  const m = src.match(/<main>([\s\S]*?)<\/main>/);
+  assert.ok(m, 'the page has a <main>');
+  return textOf(m[1]);
+}
+
+// The page's <h2> sections: [{ heading, body }], body being the text up to the
+// next <h2> or the end of <main>.
+function sections(src) {
+  const main = src.match(/<main>([\s\S]*?)<\/main>/)[1];
+  return [...main.matchAll(/<h2>([\s\S]*?)<\/h2>([\s\S]*?)(?=<h2>|$)/g)].map((m) => ({
+    heading: textOf(m[1]),
+    body: textOf(m[2]),
+  }));
+}
+
+const foldQuotes = (s) => s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+  'September', 'October', 'November', 'December'];
+function parseDate(s) {
+  const m = s.match(/^(\w+) (\d{1,2}), (\d{4})$/);
+  assert.ok(m, `"${s}" is a Month D, YYYY date`);
+  const month = MONTHS.indexOf(m[1]);
+  assert.ok(month >= 0, `"${m[1]}" is a month`);
+  return Date.UTC(+m[3], month, +m[2]);
+}
+function effective(src) {
+  const m = src.match(/<p class="date">Effective: ([^<]+)<\/p>/);
+  assert.ok(m, 'the page has an Effective date');
+  return parseDate(m[1]);
+}
+
+// SHA-256 of `git show 7c24d64:site/terms.html`, the Terms before ngp-sync#21.
+const PREVIOUS_TERMS_SHA256 = '377b6fedc17e2cf90fd61e2f085fc1b69868b0f867f9b6c3e702c962189833cf';
+const PREVIOUS_NOTICE = /<p id="previous-notice">[\s\S]*?<\/p>\n/;
+
+test('legal pages: one shared style block', () => {
+  const [first, ...rest] = LEGAL.map((name) => {
+    const blocks = [...read(name).matchAll(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi)];
+    assert.equal(blocks.length, 1, `${name} has one <style>`);
+    return blocks[0][0];
+  });
+  for (const block of rest) assert.equal(block, first);
+});
+
+test('privacy.html: sync is not end-to-end encrypted, and says so once', () => {
+  assert.ok(
+    mainText(read('privacy.html')).includes(
+      'It is encrypted in transit (TLS), but it is not end-to-end encrypted: our server holds the keys and can read it.',
+    ),
+  );
+  let endToEnd = 0;
+  for (const { name, src } of pages()) {
+    endToEnd += (src.match(/end-to-end/gi) || []).length;
+    assert.doesNotMatch(src, /passphrase/i, `${name} mentions no passphrase`);
+  }
+  assert.equal(endToEnd, 1, '"end-to-end" appears once across site/*.html');
+});
+
+test('privacy.html: the approved sections, in order', () => {
+  const src = read('privacy.html');
+  assert.deepEqual(sections(src).map((s) => s.heading), [
+    'What we collect', 'What we don’t collect', 'NGP Browser', 'NGP Phone', 'Outside services',
+    'Retention and deletion', 'Security', 'Your choices', 'Children', 'Changes', 'Contact',
+  ]);
+  const text = mainText(src);
+  assert.ok(text.includes('(for example “Pixel 9 · NGP Phone”)'));
+  assert.ok(text.includes('sends only its own device info, such as its name, model and app version.'));
+});
+
+test('privacy.html: GitHub line, 18+, 14 days’ notice, private-channel contact', () => {
+  const src = read('privacy.html');
+  const items = [...src.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  assert.ok(items.includes('GitHub: downloads of NGP’s apps.'));
+  const text = mainText(src);
+  assert.ok(text.includes('NGP is not for anyone under 18'));
+  assert.ok(text.includes('at least 14 days before it takes effect'));
+  assert.ok(text.includes(
+    'Privacy requests: open an issue at github.com/orzelig/ngp-releases asking for a private channel',
+  ));
+});
+
+test('terms.html: sections 1 to 14, then Contact', () => {
+  const headings = sections(read('terms.html')).map((s) => s.heading);
+  assert.equal(headings.length, 15);
+  headings.slice(0, 14).forEach((h, i) => assert.match(h, new RegExp(`^${i + 1}\\. `)));
+  assert.equal(headings[4], '5. NGP Phone and its assistant');
+  assert.equal(headings[13], '14. Governing law');
+  assert.equal(headings[14], 'Contact');
+  const text = mainText(read('terms.html'));
+  assert.ok(text.includes('You must be at least 18 to use the Service.'));
+  assert.ok(text.includes('governed by the laws of the State of Texas'));
+  assert.ok(text.includes('at least 14 days before it takes effect'));
+  assert.ok(sections(read('terms.html'))[11].body.includes('Sections 2 and 9–14 survive termination.'));
+});
+
+test('terms.html: unchanged sections match the previous Terms word for word', () => {
+  const now = sections(read('terms.html'));
+  const before = sections(read('terms-previous.html'));
+  for (const [n, p] of [[3, 3], [4, 4], [6, 5], [9, 8], [10, 9], [11, 10], [14, 13]]) {
+    assert.equal(
+      now[n - 1].heading.replace(/^\d+\. /, ''),
+      before[p - 1].heading.replace(/^\d+\. /, ''),
+      `§${n} has today's §${p} heading`,
+    );
+    assert.equal(foldQuotes(now[n - 1].body), foldQuotes(before[p - 1].body), `§${n} is today's §${p}`);
+  }
+});
+
+test('terms.html: What changed comes first and links to the previous Terms', () => {
+  const src = read('terms.html');
+  const m = src.match(/<p class="date">[^<]*<\/p>\s*(<p id="what-changed">[\s\S]*?<\/p>)/);
+  assert.ok(m, '#what-changed directly follows .date');
+  assert.match(m[1], /<a href="\/terms-previous\.html">previous Terms<\/a>/);
+  const notice = read('terms-previous.html').match(PREVIOUS_NOTICE);
+  assert.ok(notice, 'terms-previous.html has #previous-notice');
+  assert.match(notice[0], /<a href="\/terms\.html">current Terms<\/a>/);
+});
+
+test('terms-previous.html: the baseline Terms plus one notice', () => {
+  const src = read('terms-previous.html');
+  assert.equal((src.match(/id="previous-notice"/g) || []).length, 1);
+  const without = src.replace(PREVIOUS_NOTICE, '');
+  const sha = require('node:crypto').createHash('sha256').update(without, 'utf8').digest('hex');
+  assert.equal(sha, PREVIOUS_TERMS_SHA256);
+});
+
+test('legal pages: effective dates are 14 days apart, and the archive names the Terms date', () => {
+  const privacy = effective(read('privacy.html'));
+  const terms = effective(read('terms.html'));
+  assert.equal(terms - privacy, 14 * 24 * 60 * 60 * 1000);
+  const m = read('terms-previous.html').match(PREVIOUS_NOTICE)[0].match(/take effect on ([^.]+)\./);
+  assert.ok(m, 'the notice names a date');
+  assert.equal(parseDate(m[1]), terms);
+});
+
+test('site pages: no email address', () => {
+  for (const { name, src } of pages()) {
+    // CSS at-rules (@media) are not addresses; everything outside <style> is checked.
+    const markup = src.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
+    assert.doesNotMatch(markup, /@|mailto:/i, `${name} has no @ or mailto: outside its CSS`);
+  }
+  for (const name of ['privacy.html', 'terms.html']) {
+    assert.match(read(name), /<a href="https:\/\/github\.com\/orzelig\/ngp-releases\/issues">github\.com\/orzelig\/ngp-releases<\/a>/);
   }
 });
