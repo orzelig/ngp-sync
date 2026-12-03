@@ -51,9 +51,14 @@ The full design, with the contracts and the follow-on issues' texts, is
   `Name`, `NonUniqueName` and the marshalled `EntitySpecifics`; `Name` and
   `NonUniqueName` are removed from the row. ClientID, ID, DataType, times,
   Version, Deleted, Folder, ParentID, UniquePosition, hashed tags and the
-  tag, count and marker items stay readable. A row without the magic is a
-  pre-lock row and is read as it is. One shared test vector keeps go-sync and
-  identity from drifting.
+  tag, count and marker items stay readable, and are not authenticated: a
+  table writer can still delete rows or change them. Every seal and every
+  vault wrap takes a fresh 12-byte nonce from a CSPRNG, never reused under the
+  same key, and a 16-byte tag checked before any plaintext byte is used. A row
+  without the magic is a pre-lock row and is read as it is only until the
+  account's seal pass has finished and the vault records `sealed`; after that
+  it fails closed. One shared test vector keeps go-sync and identity from
+  drifting.
 - **The vault is `vault.json` in identity, with its own master key.** It sits
   on `identity_data`, one entry per account keyed by sync ClientID,
   `{v, wrapped, created}`, each data key wrapped by `VAULT_MASTER_KEY`
@@ -63,6 +68,10 @@ The full design, with the contracts and the follow-on issues' texts, is
   and `VAULT_INTERNAL_SECRET`. Creating it is part of Or's deploy step, and
   the runbook tells Or to back it up and `vault.json`, apart from each other:
   losing either loses every account's synced data on the server.
+- **One data key per account, ever.** The first unwrap and `/vault/create`
+  share one check-then-insert under the vault's mutex, and a key is returned
+  only after the save that holds it has succeeded, so two racing callers end
+  with one stored key.
 - **The master key is versioned for rotation.** Each entry records the version
   that wrapped it. Rotation sets the new key and `VAULT_MASTER_KEY_OLD`, and
   identity re-wraps at start; it never touches or wipes synced data. **Cloud
@@ -77,7 +86,18 @@ The full design, with the contracts and the follow-on issues' texts, is
   `device` (the token's `dev` names no device of the account); 403 `legacy`
   (below); 503 vault not configured or entry unreadable. go-sync turns 401 and
   403 into a 401 to the device, and 503 or no answer into a 503, and never
-  writes an unsealed row.
+  writes an unsealed row. The same listener answers `POST /vault/sealed` (same
+  secret and checks, records that the account's seal pass has finished) and
+  `POST /vault/create`, which is authorized by `SYNC_ADMIN_SECRET`, never by
+  `VAULT_INTERNAL_SECRET`, because it mints a key with no user token.
+- **go-sync's admin listener answers three routes.** ADR 0008 says the `:8296`
+  listener answers only `POST /admin/account/delete`. This record replaces
+  that clause: it also answers `POST /admin/vault/forget` and
+  `POST /admin/vault/seal-idle`, and nothing else. The rest of ADR 0008's
+  rules for that listener hold for all three routes.
+- **Sealing cannot be turned off in production.** `NGP_SEAL=off` exists for the
+  test profile only, and a test fails if the production `gosync` service
+  names it.
 - **Keys live in go-sync's memory only, for at most 15 minutes.** Cached by
   SHA-256 of the token, for the smaller of 900 seconds and the token's
   remaining life; never in Redis, DynamoDB, a file or a log. They are dropped
@@ -86,8 +106,10 @@ The full design, with the contracts and the follow-on issues' texts, is
 - **Access tokens carry `dev`, the device's ID** (the refresh-token hash).
   Removing a device ends its sync at once when its token carries `dev`.
 - **Tokens without `dev` work until they expire, and are refused 90 days after
-  cutover.** `cutover` is when `vault.json` was first created. A token without
-  `dev` issued after cutover is refused at once.
+  cutover.** `cutover` is when `vault.json` was first created; it is written
+  once and kept by every save, rotation included, and a file without a real
+  `cutover` does not start the vault. A token without `dev` issued after
+  cutover is refused at once.
 - **Rows from before the lock are sealed from the account's next sync**, in a
   background pass with the key go-sync already holds, by conditional update,
   without bumping `Version` or `Mtime`. A failed update leaves the row as it
@@ -95,17 +117,22 @@ The full design, with the contracts and the follow-on issues' texts, is
   (`POST /admin/vault/seal-idle` calling `POST /vault/create`), which creates a
   key only for an account with no entry and **never opens an existing key**.
 - **Brave-style tokens are refused (401) while sealing is on.** They belong to
-  no NGP account, so there is no data key for their rows.
+  no NGP account, so there is no data key for their rows, and unsealed their
+  contents and titles would be readable in a table leak.
 - **Account deletion destroys the data key after the wipe, before the
   record.** The order is: revoke devices, wipe through go-sync, destroy the
-  vault entry, delete the account record. A failed destroy answers 500 and a
-  retry is safe. This extends ADR 0008's order.
+  vault entry, delete the account record. Destroying an account with no entry
+  succeeds and changes nothing, so ADR 0008's retry after a failed record save
+  still reaches the record delete. A failed destroy of an entry that exists
+  answers 500 and a retry is safe. This extends ADR 0008's order.
 - **The web viewer shows four kinds, read-only.** Bookmarks, history, open
   tabs and the reading list, at `id.ngp.one/account/data`, inside identity,
   for a live web sign-in (#25's record), reading the vault directly and never
   through `/vault/unwrap`. **Passwords and payment data never appear on the
-  web viewer.** Passwords on the web are a possible later opt-in behind an
-  extra step, Or's to decide, not designed now.
+  web viewer.** A stolen web sign-in still exposes history and open-tab URLs,
+  which often carry reset links, OAuth codes and session ids. Passwords on the
+  web are a possible later opt-in behind an extra step, Or's to decide, not
+  designed now.
 - **The passkey lock is opt-in, and the devices encrypt under it.** The
   account key is made on the device and stored on the server only in
   envelopes opened by a passkey's PRF output or by a recovery key shown once.
@@ -114,6 +141,13 @@ The full design, with the contracts and the follow-on issues' texts, is
   under the passkey lock may ever be called end-to-end encrypted, and only in
   words Or approves when it ships; the privacy page must then say so. The
   draft sentences on #27 are not approved copy.
+- **Web unlock under the passkey lock is inside NGP's trust boundary.** The
+  in-page decryption on id.ngp.one runs script identity serves, which receives
+  the PRF output and the account key, so a changed deploy could read what is
+  opened there. Only NGP Browser and NGP Phone can support "NGP can't read
+  it"; no wording may claim it for the web viewer unless a later design moves
+  decryption out of server-supplied script. The server-side data key is never
+  sent to the page.
 - **Two proofs come before the passkey lock is designed in detail**, in
   ngp-browser: that History sync can stay on under a custom passphrase in the
   fork, and that the fork can use an `ngp.one` passkey with PRF through iCloud

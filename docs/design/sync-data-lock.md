@@ -76,21 +76,68 @@ envelope = flags (1 byte: bit0 Name present, bit1 NonUniqueName present)
            | the marshalled EntitySpecifics, to the end
 ```
 
+- **Nonce.** Every seal takes a fresh 12-byte nonce from a CSPRNG
+  (`crypto/rand`), never derived from ClientID, ID, Version or a counter, and
+  never reused under the same data key: an update of an item is a new seal with
+  a new nonce. A repeated nonce under one key lets someone holding only the
+  table recover plaintext and forge rows, so the implementation has no code
+  path that reuses or chooses a nonce any other way. (Random 96-bit nonces stay
+  well inside GCM's bound for the number of rows one account writes.)
+- **Tag.** The GCM tag is the full 16 bytes, at the end of the ciphertext. It is
+  checked before any byte of the envelope is used; a row whose tag does not
+  check is never partly parsed or served.
+
 A marshalled protobuf never starts with `0x00`, so a row whose `Specifics` does
-not start with the 5-byte magic is a row from before the lock and is read as it
-is. The same test vector (key, nonce, row, sealed bytes) is in go-sync's tests
-and identity's tests, so the two implementations cannot drift.
+not start with the 5-byte magic is a row from before the lock. It is read as it
+is **only until the account's seal pass has finished** (below): after that,
+the vault entry records `sealed`, and a row without the magic fails closed like
+a row that does not open. Otherwise anyone who can write the table could
+replace a sealed value with ordinary protobuf and every device would merge it.
+(DynamoDB on the compose network does not authenticate its callers.)
+
+The seal protects the contents and binds each one to its account and item
+(the aad), so a sealed value moved to another row does not open. It does not
+authenticate the readable bookkeeping: someone who can write the table can
+still delete rows or change `Deleted`, `ParentID`, `UniquePosition` or the
+times. The lock is about who can read the contents, not about who can write
+the table.
+
+The same test vector (key, nonce, row, sealed bytes) is in go-sync's tests
+and identity's tests, so the two implementations cannot drift. The vector's
+fixed nonce exists only in the test; production code takes no nonce as input.
 
 ## The vault (identity)
 
 - **File:** `vault.json` beside identity's `DATA_FILE`, on `identity_data`,
   written 0600 by temp file and rename like the store. It holds `cutover` (the
   time the file was first created) and one entry per account, keyed by the
-  account's sync ClientID: `{v, wrapped, created}`.
+  account's sync ClientID: `{v, wrapped, created, sealed}`.
   - `wrapped` = nonce | AES-256-GCM(master key version `v`, data key, aad
-    `"ngp-vault|" + ClientID + "|" + v`).
+    `"ngp-vault|" + ClientID + "|" + v`). Each wrap, including every re-wrap at
+    rotation, takes a fresh 12-byte nonce from a CSPRNG, never reused under the
+    same master-key version, and a 16-byte tag that is checked before the data
+    key is used.
   - A data key is 32 random bytes, created the first time one is asked for with
-    a valid sign-in.
+    a valid sign-in (see "Creating a data key" below).
+  - `sealed` is the time go-sync reported that the account has no row left
+    without the magic (`POST /vault/sealed`, below); empty until then. It is
+    kept in the vault, not the sync table, because a table writer could delete
+    a marker kept there.
+- **`cutover` is written once.** It is set when the file is first created and
+  is copied unchanged by every later save, rotation included. A `vault.json`
+  whose `cutover` is missing, zero or in the future stops identity from
+  starting the vault (the endpoints answer 503, nothing is overwritten), since
+  a zero `cutover` would make every token without `dev` look issued after it
+  and refuse every shipped browser at once.
+- **Creating a data key.** There are two creators, the first unwrap for an
+  account and `POST /vault/create`. Both run one check-then-insert under the
+  vault's mutex: look the ClientID up; if an entry exists, unwrap and use it
+  (unwrap) or answer 409 (create); if none, make the key, wrap it, and save the
+  file. The key is returned only after the save has renamed into place; if the
+  save fails the entry is dropped from memory and the answer is 503, so no row
+  is ever sealed with a key the vault does not hold. Two racing callers
+  therefore always end with one stored key: the one that loses the race reads
+  the winner's.
 - **Master key:** `VAULT_MASTER_KEY=<version>:<64 hex>`, in identity's
   environment only.
   - Identity refuses to start the vault when the key is malformed or equals
@@ -114,13 +161,16 @@ and identity's tests, so the two implementations cannot drift.
   the server.** The runbook tells Or to back up both, apart from each other,
   before the first deploy. (Linked devices keep their local copies, and
   re-upload after a reset.)
-- **Locking:** the vault has its own mutex, taken last and held across nothing
-  else. Order stays `a.mu`, then the store's lock, then the vault's.
+- **Locking:** the vault has its own mutex, taken last. It is the critical
+  section for every read-modify-save of the file (creating, marking sealed,
+  destroying, rotating), and it is held across the save but across no other
+  lock and no HTTP call. Order stays `a.mu`, then the store's lock, then the
+  vault's.
 
 ## The unwrap contract
 
 Identity serves it on a second listener, `VAULT_ADDR` (default `:8302`), which
-answers only the two routes below. Compose does not publish 8302 and the
+answers only the three routes below. Compose does not publish 8302 and the
 Caddyfile does not name it. A test fails if either changes (the same test shape
 as 8296).
 
@@ -129,8 +179,11 @@ POST http://identity:8302/vault/unwrap
 Authorization: Bearer <VAULT_INTERNAL_SECRET>
 {"token":"<the access token from the sync request>"}
 
-200 {"client_id":"<64 hex>","key":"<base64, 32 bytes>","expires_in":<seconds>}
+200 {"client_id":"<64 hex>","key":"<base64, 32 bytes>","expires_in":<seconds>,"sealed":<bool>}
 ```
+
+`sealed` is true once the entry records that the account's seal pass has
+finished; go-sync then refuses rows without the magic.
 
 Checks, in this order, each with its answer. Nothing is unwrapped before the
 last one passes:
@@ -163,16 +216,42 @@ last one passes:
 
 ```
 POST http://identity:8302/vault/create        (the operator's sealing step only)
-Authorization: Bearer <VAULT_INTERNAL_SECRET>
+Authorization: Bearer <SYNC_ADMIN_SECRET>
 {"client_id":"<64 hex>"}
 
 201 {"key":"…"}   the ClientID belongs to a user record and had no entry: one is created
 409               an entry already exists: nothing is returned, ever
 404               no user record has that ClientID
+401               any other bearer, VAULT_INTERNAL_SECRET included
 ```
 
-`/vault/create` never opens an existing key. It can only make a key for an
-account whose rows are all still unsealed.
+- **`/vault/create` is authorized by the operator's admin secret, not by
+  `VAULT_INTERNAL_SECRET`.** It mints a key with no user token, so it must not
+  be reachable with the secret go-sync's unwrap client attaches to every sync
+  request. In go-sync, `POST /admin/vault/seal-idle` forwards the
+  `Authorization` header it was itself called with (already checked against
+  `SYNC_ADMIN_SECRET`); the unwrap client is built with
+  `VAULT_INTERNAL_SECRET` only and has no reference to the admin secret. A
+  test calls `/vault/create` with `VAULT_INTERNAL_SECRET` and expects 401 and
+  no new entry.
+- `/vault/create` never opens an existing key: 409 returns nothing. It makes a
+  key only when the ClientID has no entry, which is under the same
+  check-then-insert as the first unwrap. An account with sealed rows always
+  has an entry (an entry is removed only by account deletion, after the wipe),
+  so create cannot hand out a second key for rows already sealed.
+
+```
+POST http://identity:8302/vault/sealed        (go-sync's seal pass, when it finds no unsealed row)
+Authorization: Bearer <VAULT_INTERNAL_SECRET>
+{"token":"<the access token the pass is running under>"}
+
+204    the entry now records `sealed` (unchanged if it already did)
+```
+
+It runs the same checks as `/vault/unwrap`, in the same order and with the
+same answers, and then sets `sealed` on the account's entry under the vault's
+mutex. It never clears it. Only account deletion, which removes the entry,
+does.
 
 ## go-sync: `gosync/0003-ngp-seal.patch`
 
@@ -186,12 +265,14 @@ A new patch after `0002`, with its code in new files, not extending
   - Identity unreachable, or answering 5xx, becomes a 503. Nothing is read or
     written.
   - **Brave-style tokens are refused (401) while sealing is on.** They belong
-    to no NGP account, so there is no key to seal their rows with, and leaving
-    them unsealed would break "a table leak shows only ciphertext". NGP Browser
+    to no NGP account, so there is no key to seal their rows with. Left
+    unsealed, their contents and titles would be readable in a table leak,
+    which is exactly what the lock exists to prevent (the bookkeeping listed
+    under "What stays readable" is readable for every account). NGP Browser
     and NGP Phone only ever send NGP tokens. If anything of Or's still syncs
     with a Brave seed, this is the decision to revisit.
 - **The key cache.** A map in go-sync's memory, by SHA-256 of the token:
-  `{ClientID, key, expires}`.
+  `{ClientID, key, expires, sealed}`.
   - An entry lives `expires_in` seconds, never more than 15 minutes. A sweep
     each minute zeroes and drops expired entries.
   - It is never written to Redis, DynamoDB, a file or a log.
@@ -204,6 +285,9 @@ A new patch after `0002`, with its code in new files, not extending
     an unsealed row.
   - A row with the magic that does not open fails the request with a 500 and a
     log line naming ClientID and ID. It is never served as it is.
+  - A row without the magic is served as it is only while the account is not
+    yet `sealed`. Once it is, such a row fails the request the same way, with
+    a log line saying the magic is missing.
 - **Sealing rows from before the lock.** After a request is served, go-sync
   starts one background pass for that account, with the key it already holds.
   - It queries the partition for rows that have `Specifics` not beginning with
@@ -213,24 +297,40 @@ A new patch after `0002`, with its code in new files, not extending
   - A row that changed in between is skipped, since the commit that changed it
     sealed it. A failed update leaves the row exactly as it was.
   - The pass repeats until a query finds none, or until the key lapses. One
-    pass per account at a time. An account found fully sealed is remembered in
-    memory, so it is not queried again until a restart.
+    pass per account at a time.
+  - When a query finds none, the pass calls `POST /vault/sealed` with the
+    token it runs under, and marks the cached entry `sealed`. From then on
+    rows without the magic fail closed for that account, across restarts,
+    because the mark is in the vault. An account already `sealed` starts no
+    pass. A new account's first pass finds no rows and is marked at once.
+  - `seal-idle` has no user token, so it does not mark an account. The
+    account's next sync starts a pass, which finds no unsealed row and marks
+    it; until that pass, a row without the magic in that account would still
+    be read.
 - **Admin routes, on `:8296` with `SYNC_ADMIN_SECRET`** (the listener from
-  #24; this adds two routes to its one):
+  #24). ADR 0008 says that listener answers only `POST /admin/account/delete`;
+  this design replaces that clause: it answers that route and the two below,
+  and nothing else. Everything else ADR 0008 says about the listener (not
+  published, not proxied, its secret's rules, 405/401/400 before anything is
+  read) holds for all three.
   - `POST /admin/vault/forget` with `{"account_id":"x:<xid>"}` calls `Forget`.
     Identity calls it after removing a device and after "remove all". If the
     call fails the removal still stands, and the key lapses within 15 minutes;
     the removed device's next unwrap is refused in any case.
   - `POST /admin/vault/seal-idle`, run by the operator, scans the table for
-    accounts that still have unsealed rows. For each it asks `/vault/create`:
-    on 201 it seals that account's rows and drops the key; on 409 it skips the
+    accounts that still have unsealed rows. For each it asks `/vault/create`,
+    forwarding the operator's own `Authorization` header: on 201 it seals that account's rows and drops the key; on 409 it skips the
     account (its next sync finishes the job); on 404 it reports the partition
     as an orphan. It answers with the counts of each.
   - The wipe from #24 also calls `Forget` for the wiped account.
 - **Configuration.** `VAULT_URL=http://identity:8302` and
   `VAULT_INTERNAL_SECRET` on `gosync`, both required by compose.
-  - go-sync does not start without them unless `NGP_SEAL=off` is set, which the
-    `gosync-test` profile uses for the existing suites.
+  - go-sync does not start without them unless `NGP_SEAL=off` is set.
+    `NGP_SEAL=off` is for tests only: the `gosync-test` profile sets it for the
+    existing suites, and nothing else does. A test fails if the production
+    `gosync` service in `docker-compose.yml` names `NGP_SEAL` at all (the same
+    shape as the test that 8302 is unpublished). go-sync logs a warning on
+    every start with sealing off.
   - go-sync does not start when `VAULT_MASTER_KEY` is in its environment.
   - `VAULT_INTERNAL_SECRET` must differ from `SYNC_JWT_SECRET` and
     `SYNC_ADMIN_SECRET`.
@@ -245,8 +345,15 @@ through go-sync, then **destroy the account's vault entry**, then delete the
 account record.
 
 - The wipe drops go-sync's cached keys for the account.
-- If destroying the entry fails, the answer is 500, the record stays, and a
-  retry is safe (the wipe is idempotent).
+- **Destroying is idempotent.** Destroying the entry of an account that has
+  none succeeds and does not change the file. That is the retry ADR 0008
+  already has: the wipe returned 200, the record's save then failed and was
+  put back, and the same POST runs again. On that second pass the entry is
+  already gone, and the destroy must not stand in the way of the record
+  delete.
+- If destroying an entry that exists fails (the save fails), the answer is
+  500, the record stays, and a retry is safe: the wipe is idempotent, and so
+  is the destroy.
 - After it, any copy of that account's sealed rows left anywhere (a table
   backup, a disk snapshot older than the vault file) cannot be opened, because
   the only key that opened them is gone. A snapshot that holds both the old
@@ -268,11 +375,17 @@ account record.
   `GET /account/data` (the four kinds with their counts) and
   `GET /account/data/bookmarks`, `/history`, `/tabs`, `/reading-list`. They are
   read-only: GET only, no forms.
-- **Reading.** Identity reads the sync table read-only, as it does for the
-  counts (`identity/dynamo.go`): the type's keys from
-  `ClientIDDataTypeMtimeIndex`, then the rows, 200 to a page. It opens sealed
-  rows with the account's data key and reads unsealed rows as they are. go-sync
-  stays the only writer (ADR 0008).
+- **Reading.** Identity reads the sync table read-only with the same query as
+  the counts (`SyncSummary` in `identity/dynamo.go`): a base-table `Query` on
+  `ClientID = :c`, here with a `FilterExpression` on `DataType` for the page's
+  kind and a projection of `ID`, `DataType`, `Deleted`, `Mtime`, `Specifics`,
+  `Name` and `NonUniqueName`, 200 items to a page. It does not use
+  `ClientIDDataTypeMtimeIndex`, which projects only `Folder` besides its keys
+  (`gosync/table.json`) and has no `Specifics`. Deleted rows are skipped, as
+  for the counts. It opens sealed rows with the account's data key; a row
+  without the magic is read as it is only while the entry is not `sealed`, and
+  otherwise counted as "could not be shown". go-sync stays the only writer
+  (ADR 0008).
 - **Decoding.** Identity stays standard-library only. A small protobuf wire
   reader (`identity/pbwire.go`) reads just the fields the pages show, with
   field numbers taken from go-sync's `schema/protobuf/sync_pb/*.proto` at
@@ -282,8 +395,9 @@ account record.
   methods, addresses and every other type are never opened by the viewer. A
   test seeds a password row and a payment row and fails if any byte of their
   contents appears in any viewer response.
-- **Limits a person will see:** go-sync keeps history for 14 days, so that is
-  what the history page shows. A row that does not open, or whose contents the
+- **Limits a person will see:** the history page shows the history rows in
+  the account's partition, the same rows the counts include; go-sync's table
+  sets no expiry on them. A row that does not open, or whose contents the
   browser itself encrypted, is counted as "could not be shown" and never
   printed raw.
 - **Safety of the pages:** `Cache-Control: no-store`,
@@ -295,8 +409,14 @@ account record.
   Or's to give or approve in the viewer's pull request. No sentence may read as
   a claim that NGP cannot read the data.
 - **Passwords and payment data never appear on the web viewer**, so a stolen
-  web sign-in cannot expose them. **Passwords on the web** are a possible later
-  opt-in behind an extra step. It is Or's decision, not designed or built now.
+  web sign-in cannot expose them. That does not make a stolen web sign-in
+  harmless: history and open tabs, which the viewer shows, often carry
+  password-reset links, OAuth codes and session ids in their URLs, and a
+  stolen sign-in exposes those along with everything else on the four pages.
+  This is why the viewer waits for #25's removable sign-ins, and the viewer
+  issue's pull request has it in front of Or with the page copy.
+- **Passwords on the web** are a possible later opt-in behind an extra step.
+  It is Or's decision, not designed or built now.
 
 ## The optional passkey lock (opt-in, ships later)
 
@@ -308,8 +428,9 @@ Or schedules it, because two things have to be proven in ngp-browser first
   everything before upload, with Chromium's own encrypted format (the
   custom-passphrase mode the fork currently hides), using an **account key**
   made on the device. The server stores only ciphertext and never has the
-  account key. Only for these accounts is the data end-to-end encrypted, and
-  only then may any text say so.
+  account key. Only for these accounts, and only on NGP Browser and NGP Phone
+  (see "On the web" below), is the data end-to-end encrypted, and only then
+  may any text say so.
 - **The passkey also locks the key.** The account key is stored on the server
   only inside **envelopes**, each one the account key encrypted by a secret the
   server never sees:
@@ -336,12 +457,24 @@ Or schedules it, because two things have to be proven in ngp-browser first
   uploading readable data again.
 - **On the web,** the data opens only with the passkey on that computer: the
   viewer page fetches ciphertext and the envelope and decrypts in the page. The
-  server-side viewer shows nothing for such an account.
+  server-side viewer shows nothing for such an account, and the server-side
+  data key is never sent to the page.
+- **Web unlock is inside NGP's trust boundary.** The page that runs the
+  passkey and decrypts is script that identity serves from id.ngp.one. That
+  script receives the passkey's PRF output and the opened account key, so a
+  changed deploy of identity (by NGP, or by anyone who controls the VM) could
+  read the data of anyone who unlocks on the web. For the web viewer the
+  passkey lock is therefore not end-to-end, and no text may say that NGP
+  cannot read data opened on the web. Only NGP Browser and NGP Phone, whose
+  code is not served by NGP's server at the moment of unlock, can support
+  "NGP can't read it". The passkey lock's own design pass (#32) keeps this
+  limit unless it moves decryption out of server-supplied script, and decides
+  with Or whether web unlock ships at all under it.
 - **The server lock stays underneath.** go-sync still seals what it is given.
   For these accounts it adds nothing a person relies on.
 - **What stays visible to NGP even then:** how many items of each type, their
-  sizes and when they changed. Or should have this in front of them when
-  approving the words.
+  sizes and when they changed, and (above) anything opened through the web
+  viewer. Or should have this in front of them when approving the words.
 - **To prove first, in ngp-browser** (spikes, before the passkey lock is
   designed in detail):
   1. Chromium turns History sync off when everything is encrypted with a
@@ -367,7 +500,9 @@ record:
 
 When the passkey lock ships, Or approves the exact words, and the privacy page
 must then say that data under the passkey lock is end-to-end encrypted and NGP
-can't read it. That pull request changes the test "privacy.html: sync is not
+can't read it. Those words must not cover data opened in the web viewer, which
+runs NGP-served script (see "Web unlock is inside NGP's trust boundary"
+above). That pull request changes the test "privacy.html: sync is not
 end-to-end encrypted, and says so once" in `site/index.test.js`, and retires
 the design-memory rule that sync is never end-to-end encrypted. Until that pull
 request, no text hints at it, and the default lock never does.
@@ -399,12 +534,12 @@ acceptance criteria and Expected paths.
 
 1. **#27, this issue:** this document and ADR 0010. No dependencies.
 2. **[#29](https://github.com/orzelig/ngp-sync/issues/29), key vault in
-   identity:** the vault file, master key and rotation, `/vault/unwrap` and
-   `/vault/create` on `:8302`, the `dev` claim, the destroy step in account
-   deletion, the runbook. Waits for #27 and #24.
+   identity:** the vault file, master key and rotation, `/vault/unwrap`,
+   `/vault/create` and `/vault/sealed` on `:8302`, the `dev` claim, the destroy
+   step in account deletion, the runbook. Waits for #27 and #24.
 3. **[#30](https://github.com/orzelig/ngp-sync/issues/30), go-sync seals synced
-   data:** `0003-ngp-seal.patch`, the key cache, sealing of old rows, the two
-   admin routes, identity's forget call. Waits for #29.
+   data:** `0003-ngp-seal.patch`, the key cache, sealing of old rows and the
+   `sealed` mark, the two admin routes, identity's forget call. Waits for #29.
 4. **[#31](https://github.com/orzelig/ngp-sync/issues/31), web viewer:** the
    four read-only pages at id.ngp.one and the privacy sentence. Waits for #30
    and #25.
@@ -415,7 +550,11 @@ acceptance criteria and Expected paths.
    schedules it.
 
 A person or the board places #29, #30 and #31 in Build; their Dependencies
-sections hold them until what they wait for has shipped.
+sections hold them until what they wait for has shipped. Their bodies were
+written from the first version of this document, before the review round
+that added nonce and tag rules, `/vault/sealed`, the admin-secret check on
+`/vault/create`, idempotent destroy and the single check-then-insert. Where an
+issue body and this document differ, this document is the contract.
 
 For a person to file, since the crew gets 403 on both repositories (texts
 below):
@@ -498,6 +637,9 @@ Nothing in ngp-browser or ngp-phone is needed before the default lock ships.
   browser.
 - No protection against a live break-in on the VM or a full disk copy. Both can
   read the data under the default lock.
+- No integrity for the readable bookkeeping. Someone who can write the sync
+  table can still delete rows or change `Deleted`, `ParentID`,
+  `UniquePosition` or the times; the seal covers the contents and titles only.
 - No passwords, payment data or any fifth kind in the viewer.
 - No user-facing sentence about the default lock.
 
@@ -537,10 +679,11 @@ For the build issues, not this one:
 ## Contract impact
 
 None from this document. The build issues add: the `dev` claim in access
-tokens (additive; go-sync and the apps ignore it), `/vault/unwrap` and
-`/vault/create` on identity `:8302`, two admin routes on go-sync `:8296`, the
-sealed row format, and 401 for Brave-style tokens. `POST /account/delete` gains
-a step and a 500 case.
+tokens (additive; go-sync and the apps ignore it), `/vault/unwrap`,
+`/vault/create` and `/vault/sealed` on identity `:8302`, two admin routes on
+go-sync `:8296` (replacing ADR 0008's "only that route"), the sealed row
+format, and 401 for Brave-style tokens. `POST /account/delete` gains a step and
+a 500 case.
 
 ## Tests the build issues carry
 
@@ -549,4 +692,20 @@ refusal in the unwrap table, crypto-erase on delete, and that go-sync's
 environment holds no master key. Beside them: the shared sealing test vector in
 both go-sync and identity, that port 8302 is neither published nor proxied,
 and that no viewer response contains any byte of a seeded password or payment
-row.
+row. And, from the review of this design:
+
+- Sealing the same item twice gives two different nonces, and a row with a
+  changed tag, nonce or aad is refused before any of it is parsed.
+- `/vault/create` with `VAULT_INTERNAL_SECRET` answers 401 and creates nothing.
+- Two concurrent first unwraps (and an unwrap racing a create) for one
+  ClientID end with one stored entry, and both callers get its key.
+- A failed vault save returns no key and leaves no entry.
+- A `vault.json` with a missing or zero `cutover` does not start the vault, and
+  rotation keeps `cutover` unchanged.
+- Destroying an entry that is not there succeeds and leaves the file as it was;
+  the account-delete retry after a failed record save reaches the record
+  delete.
+- After `/vault/sealed`, a row without the magic fails the sync request and is
+  counted as "could not be shown" in the viewer; before it, the row is read.
+- The production `gosync` service in `docker-compose.yml` does not name
+  `NGP_SEAL`.
