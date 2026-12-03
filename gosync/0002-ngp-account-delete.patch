@@ -700,10 +700,10 @@ index 0000000..c162340
 +}
 diff --git a/ngpadmin/ngpadmin.go b/ngpadmin/ngpadmin.go
 new file mode 100644
-index 0000000..d353a86
+index 0000000..382eec8
 --- /dev/null
 +++ b/ngpadmin/ngpadmin.go
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,256 @@
 +// Package ngpadmin is ngp-sync's admin endpoint for account deletion
 +// (gosync/0002-ngp-account-delete.patch, ADR 0008). It listens on its own port
 +// (SYNC_ADMIN_ADDR, default :8296), which compose never publishes and Caddy
@@ -721,6 +721,7 @@ index 0000000..d353a86
 +	"crypto/sha256"
 +	"encoding/json"
 +	"errors"
++	"net"
 +	"net/http"
 +	"os"
 +	"strings"
@@ -740,6 +741,10 @@ index 0000000..d353a86
 +	// SweepInterval is how often old deletion markers are swept.
 +	SweepInterval = time.Hour
 +
++	// MinSecretLen is the shortest SYNC_ADMIN_SECRET the endpoint accepts;
++	// `openssl rand -hex 32` gives 64 characters.
++	MinSecretLen = 32
++
 +	maxBodyBytes = 1024
 +	callTimeout  = 25 * time.Second
 +
@@ -756,13 +761,16 @@ index 0000000..d353a86
 +}
 +
 +// SecretFromEnv returns SYNC_ADMIN_SECRET when the admin endpoint may run, and
-+// otherwise nil and the reason it may not: unset, or the same as
-+// SYNC_JWT_SECRET (the admin secret must never mint or verify a sync token).
++// otherwise nil and the reason it may not: unset, shorter than MinSecretLen,
++// or the same as SYNC_JWT_SECRET (the admin secret must never mint or verify a
++// sync token).
 +func SecretFromEnv() ([]byte, string) {
 +	s := os.Getenv("SYNC_ADMIN_SECRET")
 +	switch {
 +	case s == "":
 +		return nil, "SYNC_ADMIN_SECRET is not set"
++	case len(s) < MinSecretLen:
++		return nil, "SYNC_ADMIN_SECRET is shorter than 32 characters"
 +	case s == os.Getenv("SYNC_JWT_SECRET"):
 +		return nil, "SYNC_ADMIN_SECRET equals SYNC_JWT_SECRET"
 +	}
@@ -834,8 +842,7 @@ index 0000000..d353a86
 +	ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
 +	defer cancel()
 +	clientID := auth.ClientIDForAccount(in.AccountID)
-+	deletedAt := h.now().Unix()
-+	deleted, err := h.wipe(ctx, clientID, deletedAt)
++	deleted, deletedAt, err := h.wipe(ctx, clientID)
 +	if err != nil {
 +		// The ClientID only: never the request body or the X id.
 +		log.Error().Err(err).Str("clientID", clientID).Msg("ngp account delete failed")
@@ -859,22 +866,28 @@ index 0000000..d353a86
 +
 +// wipe is one account deletion, in order: the marker first, so a token issued
 +// before now is refused from here on; then every item of the partition; then
-+// the account's cache keys.
-+func (h *handler) wipe(ctx context.Context, clientID string, deletedAt int64) (int, error) {
-+	if err := h.store.PutDeletionMarker(ctx, clientID, deletedAt); err != nil {
-+		return 0, err
++// the marker again, with the time the partition was empty, so a token issued
++// while the items were being deleted is refused too; then the account's cache
++// keys. It returns the items deleted and the marker's final DeletedAt.
++func (h *handler) wipe(ctx context.Context, clientID string) (int, int64, error) {
++	if err := h.store.PutDeletionMarker(ctx, clientID, h.now().Unix()); err != nil {
++		return 0, 0, err
 +	}
 +	deleted, dataTypes, err := h.store.WipeClient(ctx, clientID)
 +	if err != nil {
-+		return deleted, err
++		return deleted, 0, err
++	}
++	deletedAt := h.now().Unix()
++	if err := h.store.PutDeletionMarker(ctx, clientID, deletedAt); err != nil {
++		return deleted, 0, err
 +	}
 +	if h.cache == nil {
-+		return deleted, errors.New("no cache")
++		return deleted, 0, errors.New("no cache")
 +	}
 +	if err := h.cache.Del(ctx, CacheKeys(h.cache, clientID, dataTypes)...); err != nil {
-+		return deleted, err
++		return deleted, 0, err
 +	}
-+	return deleted, nil
++	return deleted, deletedAt, nil
 +}
 +
 +// CacheKeys is every Redis key go-sync keeps for clientID: the type-mtime key
@@ -904,16 +917,22 @@ index 0000000..d353a86
 +		addr = DefaultAddr
 +	}
 +	go sweepLoop(ctx, store)
++	// Bind before saying "listening", so that line means the port is open. A
++	// bind failure logs "stopped", and sync goes on serving without the port.
++	ln, err := net.Listen("tcp", addr)
++	if err != nil {
++		log.Error().Err(err).Str("addr", addr).Msg("ngp admin endpoint stopped")
++		return
++	}
 +	srv := &http.Server{
-+		Addr:              addr,
 +		Handler:           h,
 +		ReadHeaderTimeout: 10 * time.Second,
 +		ReadTimeout:       10 * time.Second,
 +		WriteTimeout:      30 * time.Second,
 +	}
++	log.Info().Str("addr", addr).Msg("ngp admin endpoint listening")
 +	go func() {
-+		log.Info().Str("addr", addr).Msg("ngp admin endpoint listening")
-+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
++		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 +			log.Error().Err(err).Msg("ngp admin endpoint stopped")
 +		}
 +	}()
@@ -943,10 +962,10 @@ index 0000000..d353a86
 +}
 diff --git a/ngpadmin/ngpadmin_integration_test.go b/ngpadmin/ngpadmin_integration_test.go
 new file mode 100644
-index 0000000..3e5598c
+index 0000000..dc23f30
 --- /dev/null
 +++ b/ngpadmin/ngpadmin_integration_test.go
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,411 @@
 +package ngpadmin_test
 +
 +// Account deletion against DynamoDB and Redis, like go-sync's own suites:
@@ -986,7 +1005,7 @@ index 0000000..3e5598c
 +
 +const (
 +	jwtSecret   = "ngp-test-jwt-secret"
-+	adminSecret = "ngp-test-admin-secret"
++	adminSecret = "ngp-test-admin-secret-0123456789abcdef"
 +	bookmarks   = int32(32904)
 +	nigori      = int32(47745)
 +)
@@ -1080,6 +1099,7 @@ index 0000000..3e5598c
 +	contents := sync_pb.ClientToServerMessage_COMMIT
 +	return &sync_pb.ClientToServerMessage{
 +		MessageContents: &contents,
++		Share:           aws.String(""),
 +		Commit:          &sync_pb.CommitMessage{Entries: entries, CacheGuid: aws.String("ngp-test-cache-guid")},
 +	}
 +}
@@ -1088,6 +1108,7 @@ index 0000000..3e5598c
 +	contents := sync_pb.ClientToServerMessage_GET_UPDATES
 +	return &sync_pb.ClientToServerMessage{
 +		MessageContents: &contents,
++		Share:           aws.String(""),
 +		GetUpdates: &sync_pb.GetUpdatesMessage{
 +			FetchFolders: aws.Bool(true),
 +			FromProgressMarker: []*sync_pb.DataTypeProgressMarker{
@@ -1105,7 +1126,7 @@ index 0000000..3e5598c
 +	tok := mint(account, iat)
 +	code, rsp := s.command(tok, getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
 +	s.Require().Equal(http.StatusOK, code)
-+	s.Require().Nil(rsp.ErrorCode)
++	s.Require().Equal(sync_pb.SyncEnums_SUCCESS, rsp.GetErrorCode())
 +
 +	code, rsp = s.command(tok, commitMsg(account+"-b1", account+"-n1", account+"-b2"))
 +	s.Require().Equal(http.StatusOK, code)
@@ -1263,7 +1284,7 @@ index 0000000..3e5598c
 +
 +	code, rsp = s.command(mint("x:4242", deletedAt+1), getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
 +	s.Require().Equal(http.StatusOK, code)
-+	s.Nil(rsp.ErrorCode)
++	s.Equal(sync_pb.SyncEnums_SUCCESS, rsp.GetErrorCode())
 +}
 +
 +// 6, 7: an old token is refused and writes nothing; a new sign-up syncs from empty.
@@ -1283,7 +1304,7 @@ index 0000000..3e5598c
 +	fresh := mint("x:4242", deletedAt+1)
 +	code, rsp := s.command(fresh, getUpdatesMsg(sync_pb.SyncEnums_NEW_CLIENT))
 +	s.Require().Equal(http.StatusOK, code)
-+	s.Nil(rsp.ErrorCode)
++	s.Equal(sync_pb.SyncEnums_SUCCESS, rsp.GetErrorCode())
 +	for _, e := range rsp.GetUpdates.Entries {
 +		s.NotContains(oldIDs, *e.IdString, "old entity came back")
 +	}
@@ -1358,10 +1379,10 @@ index 0000000..3e5598c
 +}
 diff --git a/ngpadmin/ngpadmin_unit_test.go b/ngpadmin/ngpadmin_unit_test.go
 new file mode 100644
-index 0000000..45a7433
+index 0000000..5816f14
 --- /dev/null
 +++ b/ngpadmin/ngpadmin_unit_test.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,229 @@
 +package ngpadmin
 +
 +// Unit tests that need no DynamoDB or Redis: method, secret and body checks,
@@ -1383,16 +1404,18 @@ index 0000000..45a7433
 +	"github.com/brave/go-sync/cache"
 +)
 +
-+const unitSecret = "admin-secret-for-tests"
++const unitSecret = "admin-secret-for-tests-0123456789"
 +
 +type fakeStore struct {
 +	calls     []string
++	markers   []int64
 +	failWipe  bool
 +	dataTypes []int
 +}
 +
-+func (f *fakeStore) PutDeletionMarker(_ context.Context, clientID string, _ int64) error {
++func (f *fakeStore) PutDeletionMarker(_ context.Context, clientID string, deletedAt int64) error {
 +	f.calls = append(f.calls, "marker:"+clientID)
++	f.markers = append(f.markers, deletedAt)
 +	return nil
 +}
 +
@@ -1426,7 +1449,9 @@ index 0000000..45a7433
 +	t.Setenv("SYNC_ADMIN_SECRET", unitSecret)
 +	store := &fakeStore{dataTypes: []int{32904, 47745}}
 +	redis := &fakeRedis{}
-+	h, reason := NewHandler(store, cache.NewCache(redis), func() time.Time { return time.Unix(1_800_000_000, 0) })
++	// Each call to now is one second later, so the two marker writes differ.
++	clock := int64(1_800_000_000)
++	h, reason := NewHandler(store, cache.NewCache(redis), func() time.Time { clock++; return time.Unix(clock, 0) })
 +	if h == nil {
 +		t.Fatalf("handler not built: %s", reason)
 +	}
@@ -1504,12 +1529,14 @@ index 0000000..45a7433
 +	h, store, redis := newUnitHandler(t)
 +	clientID := auth.ClientIDForAccount("x:4242")
 +	for i := range 2 { // deleting twice answers 200 both times
-+		store.calls, redis.deleted = nil, nil
++		store.calls, store.markers, redis.deleted = nil, nil, nil
 +		rec := post(h, "Bearer "+unitSecret, `{"account_id":"x:4242"}`)
 +		if rec.Code != http.StatusOK {
 +			t.Fatalf("call %d: %d, want 200: %s", i, rec.Code, rec.Body)
 +		}
-+		want := []string{"marker:" + clientID, "wipe:" + clientID, "sweep"}
++		// The marker again after the wipe: a token minted while the items
++		// were being deleted has an iat at or before the final DeletedAt.
++		want := []string{"marker:" + clientID, "wipe:" + clientID, "marker:" + clientID, "sweep"}
 +		if !slices.Equal(store.calls, want) {
 +			t.Fatalf("call %d: store calls %v, want %v", i, store.calls, want)
 +		}
@@ -1521,8 +1548,11 @@ index 0000000..45a7433
 +		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 +			t.Fatal(err)
 +		}
-+		if out.AccountID != "x:4242" || out.DeletedItems != 7 || out.DeletedAt != 1_800_000_000 {
-+			t.Fatalf("answer %+v", out)
++		if len(store.markers) != 2 || store.markers[1] <= store.markers[0] {
++			t.Fatalf("marker times %v, want the second later than the first", store.markers)
++		}
++		if out.AccountID != "x:4242" || out.DeletedItems != 7 || out.DeletedAt != store.markers[1] {
++			t.Fatalf("answer %+v, want deleted_at %d (the second marker)", out, store.markers[1])
 +		}
 +		wantKeys := []string{
 +			clientID + "#interim_normal", clientID + "#interim_history",
@@ -1545,14 +1575,24 @@ index 0000000..45a7433
 +	}
 +}
 +
-+// With SYNC_ADMIN_SECRET unset, or equal to SYNC_JWT_SECRET, no handler is built.
++// With SYNC_ADMIN_SECRET unset, shorter than 32 characters, or equal to
++// SYNC_JWT_SECRET, no handler is built.
 +func TestNGPUnitHandlerNeedsItsOwnSecret(t *testing.T) {
-+	t.Setenv("SYNC_JWT_SECRET", "same")
-+	for name, s := range map[string]string{"unset": "", "same as jwt": "same"} {
++	same := strings.Repeat("s", 64)
++	t.Setenv("SYNC_JWT_SECRET", same)
++	for name, s := range map[string]string{
++		"unset":       "",
++		"31 chars":    strings.Repeat("a", MinSecretLen-1),
++		"same as jwt": same,
++	} {
 +		t.Setenv("SYNC_ADMIN_SECRET", s)
 +		if h, reason := NewHandler(&fakeStore{}, cache.NewCache(&fakeRedis{}), time.Now); h != nil || reason == "" {
 +			t.Errorf("%s: handler built (reason %q)", name, reason)
 +		}
++	}
++	t.Setenv("SYNC_ADMIN_SECRET", strings.Repeat("a", MinSecretLen))
++	if h, reason := NewHandler(&fakeStore{}, cache.NewCache(&fakeRedis{}), time.Now); h == nil {
++		t.Errorf("32 chars: handler not built: %s", reason)
 +	}
 +}
 +
@@ -1574,10 +1614,10 @@ index 0000000..45a7433
 +}
 diff --git a/server/ngp_admin.go b/server/ngp_admin.go
 new file mode 100644
-index 0000000..2026a91
+index 0000000..9436234
 --- /dev/null
 +++ b/server/ngp_admin.go
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,41 @@
 +package server
 +
 +// ngp-sync: account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008).
@@ -1602,6 +1642,10 @@ index 0000000..2026a91
 +		log.Warn().Msg("ngp admin endpoint disabled: no datastore")
 +		return
 +	}
++	// Upstream setupRouter stores &cache where cache is already a *cache.Cache,
++	// so **cache.Cache is the case that runs at the pinned ref. *cache.Cache is
++	// accepted too, so an upstream change to store the pointer itself does not
++	// silently disable the admin port.
 +	var c *cache.Cache
 +	switch v := ctx.Value(syncContext.ContextKeyCache).(type) {
 +	case *cache.Cache:

@@ -61,7 +61,10 @@ curl http://localhost:8300/healthz
 go-sync's tests, with the ngp patches applied (including account deletion), run
 against their own in-memory DynamoDB and Redis:
 `docker compose --profile test run --rm gosync-test`. `make ci` does not cover
-them.
+them. Compose reads the whole file first, so `.env` must set `SYNC_JWT_SECRET`
+and `SYNC_ADMIN_SECRET` even for this run, which uses neither. If the first
+run fails to reach DynamoDB, the in-memory DynamoDB was still starting: run it
+again.
 
 Validate the sync server with stock Brave (same protocol, no Chromium patches
 needed): `./scripts/brave-test.sh a` and `./scripts/brave-test.sh b` — start a

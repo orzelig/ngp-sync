@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,10 +29,17 @@ type RefreshToken struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// errAccountGone is the answer to issuing a credential for an account with no
+// user record, or one whose deletion is in progress (account_delete.go).
+var errAccountGone = errors.New("account deleted or being deleted")
+
 type Store struct {
 	mu   sync.Mutex
 	path string
-	Data struct {
+	// deleting counts the deletions in progress per X id (BeginDelete). Not
+	// saved: a restart ends any request that set it.
+	deleting map[string]int
+	Data     struct {
 		Users         map[string]User         `json:"users"`          // keyed by X user id
 		RefreshTokens map[string]RefreshToken `json:"refresh_tokens"` // keyed by sha256(token) hex
 	}
@@ -95,10 +103,58 @@ func (s *Store) GetUser(xid string) (User, bool) {
 	return u, ok
 }
 
-// IssueRefreshToken returns the plaintext token; only its hash is stored.
+// liveLocked reports whether xid has a user record and no deletion in
+// progress. The caller holds s.mu.
+func (s *Store) liveLocked(xid string) bool {
+	_, ok := s.Data.Users[xid]
+	return ok && s.deleting[xid] == 0
+}
+
+// BeginDelete marks xid's deletion as in progress: until the matching
+// EndDelete, IssueRefreshToken and IssueTime refuse it. Delete my account
+// calls it before go-sync's wipe starts, so no credential minted after the
+// wipe began can carry an iat later than go-sync's deletion marker.
+func (s *Store) BeginDelete(xid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deleting == nil {
+		s.deleting = map[string]int{}
+	}
+	s.deleting[xid]++
+}
+
+// EndDelete ends one BeginDelete of xid, whether the deletion finished or not.
+func (s *Store) EndDelete(xid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deleting[xid] <= 1 {
+		delete(s.deleting, xid)
+	} else {
+		s.deleting[xid]--
+	}
+}
+
+// IssueTime is the time to put in a new access token's iat for xid, read
+// under the store lock, or false when xid has no user record or is being
+// deleted. Read under the same lock as BeginDelete, so any time it returns is
+// before a deletion of xid began.
+func (s *Store) IssueTime(xid string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.liveLocked(xid) {
+		return time.Time{}, false
+	}
+	return time.Now(), true
+}
+
+// IssueRefreshToken returns the plaintext token; only its hash is stored. It
+// refuses (errAccountGone) an X id with no user record or being deleted.
 func (s *Store) IssueRefreshToken(xid, device string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.liveLocked(xid) {
+		return "", errAccountGone
+	}
 	tok := "ngpr_" + randHex(32)
 	s.Data.RefreshTokens[hashToken(tok)] = RefreshToken{
 		XID:       xid,
@@ -177,16 +233,33 @@ func (s *Store) RevokeAllDevices(xid string) (int, error) {
 // DeleteAccount removes the user record of xid and every refresh token issued
 // to it, in one save (Delete my account, account_delete.go). The next X login
 // of the same person makes a new user with a new join date.
+//
+// When the save fails, memory is put back as it was and the error returned:
+// the file still holds the account, so memory must too, or a later save of
+// another account would write the half-deletion, and the person could not
+// retry (the session would find no user record).
 func (s *Store) DeleteAccount(xid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	user, hadUser := s.Data.Users[xid]
+	tokens := map[string]RefreshToken{}
 	delete(s.Data.Users, xid)
 	for hash, rt := range s.Data.RefreshTokens {
 		if rt.XID == xid {
+			tokens[hash] = rt
 			delete(s.Data.RefreshTokens, hash)
 		}
 	}
-	return s.save()
+	if err := s.save(); err != nil {
+		if hadUser {
+			s.Data.Users[xid] = user
+		}
+		for hash, rt := range tokens {
+			s.Data.RefreshTokens[hash] = rt
+		}
+		return err
+	}
+	return nil
 }
 
 func hashToken(tok string) string {

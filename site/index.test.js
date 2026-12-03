@@ -522,6 +522,7 @@ const DELETE_RETENTION = [
   'To delete your account and synced data, use Delete my account on your account page, or contact us (below) and we’ll delete both.',
   'When you delete your account, we delete your account record, your linked devices and sign-ins, and your synced data from our servers at once.',
   'For up to 90 days we keep a deletion marker that holds only a one-way hash of your account ID and the time of deletion, so that old sign-ins can’t upload your data again; then it is removed.',
+  'If we keep backups of our servers, deleted data can stay in them until they expire, at most 14 days later.',
 ];
 
 test('privacy.html: Delete my account in Retention and deletion, in order', () => {
@@ -533,7 +534,7 @@ test('privacy.html: Delete my account in Retention and deletion, in order', () =
     assert.ok(i > at, `"${sentence.slice(0, 50)}…" follows the sentence before it`);
     at = i;
   }
-  assert.ok(retention.body.indexOf('Turning off NGP sync') > at, 'the marker sentence comes before Turning off NGP sync');
+  assert.ok(retention.body.indexOf('Turning off NGP sync') > at, 'the backups sentence comes before Turning off NGP sync');
   assert.ok(!retention.body.includes('To delete your account and synced data, contact us'), 'the old sentence is gone');
 });
 

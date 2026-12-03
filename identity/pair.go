@@ -15,13 +15,11 @@ package main
 // page that never reads or spends a code.
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"html/template"
 	"log"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -168,25 +166,15 @@ func linkClientIP(r *http.Request) string {
 	return ip.String()
 }
 
-// sessionLoginAt is when the session's X login happened. The session cookie is
-// set only at login, expiring sessionTTL later, so the login time is that
-// expiry minus sessionTTL. Zero when there is no valid session.
+// sessionLoginAt is when the session's X login happened: the session cookie's
+// issue time (sessionCookieClaims). Zero when there is no valid session of the
+// account that exists now.
 func (a *App) sessionLoginAt(r *http.Request) time.Time {
-	if a.sessionXID(r) == "" { // checks the signature and the expiry
+	xid, issuedAt, ok := a.sessionCookieClaims(r)
+	if !ok || !a.currentAccount(xid, issuedAt) {
 		return time.Time{}
 	}
-	c, _ := r.Cookie(sessionCookieName)
-	b64, _, _ := strings.Cut(c.Value, ".")
-	msg, err := base64.RawURLEncoding.DecodeString(b64)
-	if err != nil {
-		return time.Time{}
-	}
-	_, expStr, _ := strings.Cut(string(msg), "|")
-	exp, err := strconv.ParseInt(expStr, 10, 64)
-	if err != nil {
-		return time.Time{}
-	}
-	return time.Unix(exp, 0).Add(-sessionTTL)
+	return time.Unix(issuedAt, 0)
 }
 
 // recentLogin reports whether the session's X login is within phoneLoginWindow.
@@ -198,8 +186,10 @@ func (a *App) recentLogin(r *http.Request) bool {
 // bearerClaims checks the request's Bearer access token the way go-sync does
 // (signature, expiry, audience). On failure it writes a 401 and returns false.
 // It does not check revocation: a removed device's access token works until it
-// expires. It does refuse a token whose account has no user record (deleted,
-// ADR 0008).
+// expires. It does refuse a token that is not of the account that exists now
+// (currentAccount, ADR 0008): its account was deleted, or its iat is before
+// the account's CreatedAt, so it was issued to an earlier, deleted account of
+// the same X id.
 func (a *App) bearerClaims(w http.ResponseWriter, r *http.Request) (*Claims, bool) {
 	const prefix = "Bearer "
 	h := r.Header.Get("Authorization")
@@ -216,7 +206,7 @@ func (a *App) bearerClaims(w http.ResponseWriter, r *http.Request) (*Claims, boo
 		jsonError(w, http.StatusUnauthorized, "wrong audience")
 		return nil, false
 	}
-	if _, ok := a.store.GetUser(strings.TrimPrefix(claims.Sub, "x:")); !ok {
+	if !a.currentAccount(strings.TrimPrefix(claims.Sub, "x:"), claims.Iat) {
 		jsonError(w, http.StatusUnauthorized, "unknown account")
 		return nil, false
 	}

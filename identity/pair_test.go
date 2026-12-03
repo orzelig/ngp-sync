@@ -27,8 +27,10 @@ type testEnv struct {
 	mux *http.ServeMux
 }
 
-// newTestApp is an App with a store in a temp dir, no dynamo, one user with an
-// X avatar, and a mux with the routes these tests drive.
+// newTestApp is an App with a store in a temp dir, no dynamo, a mux with the
+// routes these tests drive, and two users who joined a year ago: the test user
+// with an X avatar, and "other". A year ago, so a session or token a test
+// dates in the past is still newer than the account (currentAccount).
 func newTestApp(t *testing.T) *testEnv {
 	t.Helper()
 	store, err := OpenStore(filepath.Join(t.TempDir(), "identity.json"))
@@ -37,6 +39,13 @@ func newTestApp(t *testing.T) *testEnv {
 	}
 	if err := store.UpsertUserWithAvatar(testXID, "alice", "https://pbs.example/alice.jpg"); err != nil {
 		t.Fatal(err)
+	}
+	if err := store.UpsertUser("other", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	for xid, u := range store.Data.Users {
+		u.CreatedAt = time.Now().UTC().AddDate(-1, 0, 0)
+		store.Data.Users[xid] = u
 	}
 	app := &App{
 		cfg:       Config{BaseURL: testBase, JWTSecret: []byte("test-secret")},

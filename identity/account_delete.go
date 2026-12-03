@@ -91,13 +91,9 @@ func (a *App) registerAccountDeleteRoutes(mux *http.ServeMux) {
 // handleAccountDeleteConfirm is the confirmation step: what is deleted, that
 // it cannot be undone, and the one form that deletes.
 func (a *App) handleAccountDeleteConfirm(w http.ResponseWriter, r *http.Request) {
-	xid := a.sessionXID(r)
+	xid := a.sessionXID(r) // no user record, or an earlier account's session: ""
 	if xid == "" {
-		http.Redirect(w, r, "/login?next=/account/delete", http.StatusFound)
-		return
-	}
-	if _, ok := a.store.GetUser(xid); !ok {
-		a.clearSession(w)
+		a.clearStaleSession(w, r)
 		http.Redirect(w, r, "/login?next=/account/delete", http.StatusFound)
 		return
 	}
@@ -117,6 +113,12 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// From here until this request ends, no refresh or access token is issued
+	// for the account (Store.BeginDelete): a browser link code taken just
+	// before the delete cannot mint a token whose iat is after go-sync's marker.
+	a.store.BeginDelete(xid)
+	defer a.store.EndDelete(xid)
+
 	// 1. Sign every device out. No store or HTTP call is made under a.mu here.
 	if _, err := a.store.RevokeAllDevices(xid); err != nil {
 		log.Printf("account deletion: revoke devices: %v", err)
@@ -135,7 +137,9 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. The account record, then the session.
+	// 3. The account record, then the session. A failed save leaves the record
+	// and the session as they were (Store.DeleteAccount), so the same POST can
+	// be sent again; go-sync answers 200 to a second wipe.
 	if err := a.store.DeleteAccount(xid); err != nil {
 		log.Printf("account deletion: delete record: %v", err)
 		http.Error(w, "storage error", http.StatusInternalServerError)
@@ -214,7 +218,7 @@ var accountDeleteFailedTmpl = template.Must(template.New("account-delete-failed"
 <div class="wrap">
   <h1>Delete my account</h1>
   <div class="card">
-    <p>We couldn&rsquo;t delete your account. Your devices were signed out, but your account and synced data are still here. <a href="/account/delete">Try again</a>.</p>
+    <p>We couldn&rsquo;t delete your account. Your devices were signed out, but your account is still here. <a href="/account/delete">Try again</a>.</p>
   </div>
 </div>
 `))

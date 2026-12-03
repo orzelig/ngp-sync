@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"image"
@@ -292,6 +293,10 @@ func (a *App) handleDeviceLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	refresh, err := a.store.IssueRefreshToken(entry.XID, in.Device)
+	if errors.Is(err, errAccountGone) { // deleted, or being deleted, since the code was minted
+		jsonError(w, http.StatusUnauthorized, "unknown account")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "storage error")
 		return
@@ -337,8 +342,14 @@ func (a *App) handleVerify(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(claims)
 }
 
+// mintAccessToken mints a sync access token for xid, or errAccountGone when
+// xid has no user record or is being deleted. Its iat is read under the store
+// lock (Store.IssueTime), so it is always before a deletion's wipe began.
 func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
-	now := time.Now()
+	now, ok := a.store.IssueTime(xid)
+	if !ok {
+		return "", errAccountGone
+	}
 	return MintJWT(a.cfg.JWTSecret, Claims{
 		Iss: a.cfg.BaseURL,
 		Sub: "x:" + xid,
@@ -350,6 +361,10 @@ func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
 
 func (a *App) writeTokenResponseTTL(w http.ResponseWriter, xid, refresh string, ttl time.Duration) {
 	out, err := a.tokenResponse(xid, refresh, ttl)
+	if errors.Is(err, errAccountGone) {
+		jsonError(w, http.StatusUnauthorized, "unknown account")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "token mint failed")
 		return
@@ -537,6 +552,7 @@ type accountView struct {
 func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 	xid := a.sessionXID(r)
 	if xid == "" {
+		a.clearStaleSession(w, r)
 		http.Redirect(w, r, "/login?next=/account", http.StatusFound)
 		return
 	}

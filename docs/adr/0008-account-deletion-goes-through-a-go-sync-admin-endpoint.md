@@ -44,8 +44,10 @@ zelig also wrote the privacy page's sentence about the marker.
     does not name it, so only the compose network reaches it. An identity test
     fails if `docker-compose.yml` publishes 8296 or the Caddyfile names it.
   - It needs `Authorization: Bearer <SYNC_ADMIN_SECRET>`, compared in constant
-    time. The listener starts only when that secret is set and differs from
-    `SYNC_JWT_SECRET`.
+    time. The listener starts only when that secret is set, is at least 32
+    characters, and differs from `SYNC_JWT_SECRET`. It logs `ngp admin
+    endpoint listening` only once the port is bound; a bind failure logs `ngp
+    admin endpoint stopped`, and sync goes on serving.
   - The body is `{"account_id":"x:<xid>"}`, matching
     `^x:[A-Za-z0-9_-]{1,64}$`, and at most 1 KB. go-sync derives the ClientID
     itself, with the function the JWT path uses.
@@ -60,9 +62,12 @@ zelig also wrote the privacy page's sentence about the marker.
      entities, `Client#` and `Server#` tag items, the item count, and a
      `disabled_chain` marker. Repeat until a query finds nothing, and answer
      500 after 5 passes that still find items.
-  3. Delete the Redis keys: the type-mtime key of each data type seen, and both
+  3. Write the marker again, with the time the partition was found empty, so
+     a token issued while the items were being deleted is refused too. The
+     answer's `deleted_at` is this second time.
+  4. Delete the Redis keys: the type-mtime key of each data type seen, and both
      interim counts.
-  4. Sweep old markers. A sweep failure is logged and does not fail the call.
+  5. Sweep old markers. A sweep failure is logged and does not fail the call.
 - **The deletion marker is one item outside the account's partition.**
   - It is `ClientID = "ngp_deleted_accounts"`, `ID = <the account's ClientID>`,
     `DeletedAt = <unix seconds>`, and nothing else. A test fails on a fourth
@@ -91,11 +96,30 @@ zelig also wrote the privacy page's sentence about the marker.
   person can retry. With `SYNC_ADMIN_URL` or `SYNC_ADMIN_SECRET` unset, it
   answers 503 and changes nothing. No store or HTTP call is made while holding
   `a.mu`.
-- **A missing user record ends a session and an access token.** Sessions are
-  stateless and last 30 days. `postAuth` refuses a session whose X id has no
-  user record: it clears the cookie and redirects to `/login`. `bearerClaims`
-  (`/me`, `/verify`) answers 401 for such a token. `POST /token` already fails,
-  because the refresh tokens are gone.
+- **No credential is issued while a deletion is in progress.** The handler
+  marks the X id as being deleted in the store (`BeginDelete`) before it
+  revokes devices, and clears the mark when the request ends. Meanwhile
+  `IssueRefreshToken` and the access-token mint refuse the account, and they
+  also refuse an X id with no user record. The mint reads its `iat` under the
+  store lock, so no access token minted for the account can carry an `iat`
+  after go-sync's marker: a browser link code taken just before the delete
+  gets a 401, not a token.
+- **A failed save keeps the account.** When `DeleteAccount`'s save fails, the
+  user and refresh tokens are put back in memory, as the file still has them.
+  The handler answers 500 with the session kept, and the same POST can finish;
+  go-sync answers 200 to the second wipe.
+- **A session or access token is good only for the account that exists now.**
+  Sessions are stateless and last 30 days; browser access tokens last up to 90.
+  `currentAccount` (`identity/session.go`) accepts one only when its X id has a
+  user record and it was issued no earlier than that record's `CreatedAt`,
+  compared in whole seconds. A session's issue time is its expiry minus
+  `sessionTTL`; a token's is its `iat`. `sessionXID` applies it, so every page
+  and POST that reads a session does, and `postAuth` clears the refused cookie;
+  `bearerClaims` (`/me`, `/verify`) applies it too. So after a delete, the
+  person's next X sign-in, which makes a new record, does not bring back
+  another browser's old cookie or a device's old token. `POST /token` already
+  fails, because the refresh tokens are gone. A credential issued in the same
+  second as the new record is still accepted.
 - **The privacy page publishes the marker.** `site/privacy.html`, under
   Retention and deletion, says in zelig's words that the account record,
   devices, sign-ins and synced data are deleted at once, and that a marker
@@ -104,6 +128,12 @@ zelig also wrote the privacy page's sentence about the marker.
   the marker holds, its 90 days, and "at once", which means the one confirmed
   request. A change to any of them changes the page in the same pull request,
   with Or's approval of the new wording.
+- **The privacy page publishes the backups' limit.** Right after the marker
+  sentence it says, in zelig's words under Or's overnight delegation: "If we
+  keep backups of our servers, deleted data can stay in them until they
+  expire, at most 14 days later." That is the optional nightly disk snapshots
+  `provision/gcloud.sh` documents, kept 14 days. A longer snapshot retention,
+  or another backup, changes the page in the same pull request.
 
 ## What this rules out
 
@@ -144,5 +174,5 @@ zelig also wrote the privacy page's sentence about the marker.
   table, where the old code ignores them. Old tokens of deleted accounts would
   work again until the new build is back.
 - **Backups.** The wipe covers the live table, Redis and identity's store. A VM
-  disk snapshot would still hold deleted data until it ages out, which "from
-  our servers at once" does not allow for.
+  disk snapshot still holds deleted data until it ages out; the privacy page
+  says so, for at most 14 days. Keeping snapshots longer changes that sentence.

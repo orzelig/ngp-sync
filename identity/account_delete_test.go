@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ type standIn struct {
 	mu     sync.Mutex
 	status int
 	calls  []standInCall
+	during func() // run inside the wipe, before it answers
 }
 
 type standInCall struct {
@@ -43,8 +46,11 @@ func (e *testEnv) withSyncAdmin(status int) *standIn {
 			Method: r.Method, Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: string(b),
 			Devices: len(e.app.store.ListDevices(testXID)), UserPresent: user,
 		})
-		code := s.status
+		code, during := s.status, s.during
 		s.mu.Unlock()
+		if during != nil {
+			during()
+		}
 		w.WriteHeader(code)
 		if code == http.StatusOK {
 			_, _ = io.WriteString(w, `{"account_id":"x:`+testXID+`","deleted_items":3,"deleted_at":1}`)
@@ -207,8 +213,14 @@ func TestAccountDeleteSyncFailure(t *testing.T) {
 		t.Fatalf("go-sync 500: %d, want 502", rec.Code)
 	}
 	if !strings.Contains(rec.Body.String(), "We couldn&rsquo;t delete your account.") ||
+		!strings.Contains(rec.Body.String(), "your account is still here") ||
 		!strings.Contains(rec.Body.String(), `<a href="/account/delete">Try again</a>`) {
 		t.Errorf("failure page: %s", rec.Body)
+	}
+	// The wipe may have deleted items before it failed: the page does not say
+	// the synced data is still there.
+	if strings.Contains(rec.Body.String(), "synced data") {
+		t.Errorf("failure page claims the synced data is intact: %s", rec.Body)
 	}
 	if sessionCleared(rec) {
 		t.Error("session cleared on failure")
@@ -462,5 +474,219 @@ func TestSyncAdminClientConfig(t *testing.T) {
 	t.Setenv("SYNC_ADMIN_SECRET", "")
 	if newSyncAdminFromEnv() != nil {
 		t.Error("client built without a secret")
+	}
+}
+
+// oldAccessToken is an access token of testXID issued 10 seconds ago and
+// valid for 90 days, as a browser linked before the delete holds one.
+func (e *testEnv) oldAccessToken() string {
+	e.t.Helper()
+	iat := time.Now().Add(-10 * time.Second)
+	tok, err := MintJWT(e.app.cfg.JWTSecret, Claims{
+		Iss: testBase, Sub: "x:" + testXID, Aud: jwtAudience,
+		Iat: iat.Unix(), Exp: iat.Add(90 * 24 * time.Hour).Unix(),
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tok
+}
+
+// Signing up again does not bring the deleted account's sign-ins back: a
+// session cookie and an access token issued before the new account's
+// CreatedAt are refused everywhere a session or a bearer token is read, and
+// ones issued to the new account work.
+func TestAccountDeleteSignUpAgainRefusesOldSignIns(t *testing.T) {
+	e := newTestApp(t)
+	e.withSyncAdmin(http.StatusOK)
+	oldCookie := e.sessionCookieAt(time.Now().Add(-10 * time.Second)) // another browser's
+	oldToken := e.oldAccessToken()
+
+	get := func(path string, c *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", path, nil)
+		if c != nil {
+			req.AddCookie(c)
+		}
+		return e.do(req)
+	}
+	// Before the delete, both work.
+	if rec := get("/account", oldCookie); rec.Code != 200 {
+		t.Fatalf("before: GET /account with the old cookie: %d", rec.Code)
+	}
+	if rec := e.getBearer("/me", oldToken); rec.Code != 200 {
+		t.Fatalf("before: /me with the old token: %d", rec.Code)
+	}
+
+	if rec := e.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	// The same person signs in with X again: a new user record.
+	if err := e.app.store.UpsertUserWithAvatar(testXID, "alice", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// The old cookie: every page and POST that reads a session refuses it.
+	for _, p := range []string{"/account", "/account/delete", "/account/phone"} {
+		rec := get(p, oldCookie)
+		if rec.Code != http.StatusFound || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+			t.Errorf("GET %s with the old cookie: %d %q", p, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	if !sessionCleared(get("/account", oldCookie)) {
+		t.Error("GET /account did not clear the old cookie")
+	}
+	for _, p := range []string{"/account/phone", "/account/revoke-all", "/account/logout", "/account/delete"} {
+		req := httptest.NewRequest("POST", p, strings.NewReader(url.Values{"csrf": {e.app.csrfToken(testXID)}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", testBase)
+		req.AddCookie(oldCookie)
+		rec := e.do(req)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" || !sessionCleared(rec) {
+			t.Errorf("POST %s with the old cookie: %d %q", p, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+	oldReq := httptest.NewRequest("GET", "/", nil)
+	oldReq.AddCookie(oldCookie)
+	if !e.app.sessionLoginAt(oldReq).IsZero() {
+		t.Error("sessionLoginAt counts the old cookie")
+	}
+	if codes := e.codes(); len(codes) != 0 {
+		t.Errorf("the old cookie minted a code: %v", codes)
+	}
+
+	// The old access token: /me and /verify refuse it.
+	for _, p := range []string{"/me", "/verify"} {
+		if rec := e.getBearer(p, oldToken); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s with the old token: %d", p, rec.Code)
+		}
+	}
+
+	// The new account's own cookie and token work.
+	if rec := get("/account", e.sessionCookie()); rec.Code != 200 {
+		t.Errorf("GET /account with the new cookie: %d", rec.Code)
+	}
+	newToken, err := e.app.mintAccessToken(testXID, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/me", "/verify"} {
+		if rec := e.getBearer(p, newToken); rec.Code != 200 {
+			t.Errorf("%s with the new token: %d", p, rec.Code)
+		}
+	}
+}
+
+// The check is in whole seconds: a credential issued in the same second as
+// the account was created is the account's; one a second earlier is not.
+func TestCurrentAccountWholeSeconds(t *testing.T) {
+	e := newTestApp(t)
+	created := time.Date(2026, 12, 3, 7, 0, 0, 900_000_000, time.UTC)
+	u, _ := e.app.store.GetUser(testXID)
+	u.CreatedAt = created
+	e.app.store.Data.Users[testXID] = u
+	if !e.app.currentAccount(testXID, created.Unix()) {
+		t.Error("same second refused")
+	}
+	if e.app.currentAccount(testXID, created.Unix()-1) {
+		t.Error("a second earlier accepted")
+	}
+	if e.app.currentAccount("nobody", created.Unix()) {
+		t.Error("an X id with no user record accepted")
+	}
+}
+
+// A failed save of the deletion leaves memory as the file has it: the user
+// and devices are still there, and the same POST can finish.
+func TestAccountDeleteSaveFailureKeepsTheAccount(t *testing.T) {
+	e := newTestApp(t)
+	e.withSyncAdmin(http.StatusOK)
+	e.seedDevices()
+	path := e.app.store.path
+	broken := filepath.Join(t.TempDir(), "missing", "identity.json")
+
+	e.app.store.path = broken
+	if err := e.app.store.DeleteAccount(testXID); err == nil {
+		t.Fatal("DeleteAccount saved to a missing directory")
+	}
+	if _, ok := e.app.store.GetUser(testXID); !ok {
+		t.Error("user gone from memory after a failed save")
+	}
+	if n := e.devices(testXID); n != 2 {
+		t.Errorf("%d devices after a failed save, want 2", n)
+	}
+
+	// Through the handler: the devices are revoked with the store working,
+	// then the record's save fails.
+	e.app.store.path = path
+	if _, err := e.app.store.RevokeAllDevices(testXID); err != nil {
+		t.Fatal(err)
+	}
+	e.app.store.path = broken
+	rec := e.deleteAccount()
+	if rec.Code != http.StatusInternalServerError || sessionCleared(rec) {
+		t.Fatalf("failed save: %d, session cleared %v", rec.Code, sessionCleared(rec))
+	}
+	if _, ok := e.app.store.GetUser(testXID); !ok {
+		t.Fatal("user gone after a failed save")
+	}
+	e.app.store.path = path
+	if rec := e.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+	}
+	if _, ok := e.app.store.GetUser(testXID); ok {
+		t.Error("retry left the user record")
+	}
+}
+
+// A browser link code redeemed while go-sync is wiping gets no token: no
+// refresh token is stored and no access token minted, so none can carry an
+// iat after go-sync's deletion marker. After a failed wipe, tokens are issued
+// again.
+func TestAccountDeleteNoTokenDuringWipe(t *testing.T) {
+	e := newTestApp(t)
+	s := e.withSyncAdmin(http.StatusOK)
+	e.seedDevices()
+
+	var during []int
+	s.during = func() {
+		// A browser link code taken before the delete dropped the codes.
+		code := e.app.mintLinkCode(testXID)
+		rec := e.postJSON("/device/link", map[string]any{"code": code, "device": "late browser", "ttl_days": 90})
+		during = append(during, rec.Code)
+		if _, err := e.app.store.IssueRefreshToken(testXID, "late"); !errors.Is(err, errAccountGone) {
+			t.Errorf("IssueRefreshToken during the wipe: %v", err)
+		}
+		if tok, err := e.app.mintAccessToken(testXID, time.Hour); !errors.Is(err, errAccountGone) {
+			t.Errorf("mintAccessToken during the wipe: %q %v", tok, err)
+		}
+	}
+	if rec := e.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if len(during) != 1 || during[0] != http.StatusUnauthorized {
+		t.Errorf("POST /device/link during the wipe: %v, want [401]", during)
+	}
+	if n := e.devices(testXID); n != 0 {
+		t.Errorf("%d devices after the delete", n)
+	}
+	// After the delete, no user record: still nothing is issued.
+	if _, err := e.app.store.IssueRefreshToken(testXID, "after"); !errors.Is(err, errAccountGone) {
+		t.Errorf("IssueRefreshToken after the delete: %v", err)
+	}
+
+	// A failed wipe ends the refusal: the account stays and can link again.
+	e2 := newTestApp(t)
+	s2 := e2.withSyncAdmin(http.StatusInternalServerError)
+	s2.during = func() {
+		if _, err := e2.app.store.IssueRefreshToken(testXID, "late"); !errors.Is(err, errAccountGone) {
+			t.Errorf("IssueRefreshToken during a failing wipe: %v", err)
+		}
+	}
+	if rec := e2.deleteAccount(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("failing wipe: %d", rec.Code)
+	}
+	rec := e2.postJSON("/device/link", map[string]any{"code": e2.app.mintLinkCode(testXID), "device": "browser"})
+	if rec.Code != 200 {
+		t.Errorf("link after a failed wipe: %d %s", rec.Code, rec.Body)
 	}
 }
