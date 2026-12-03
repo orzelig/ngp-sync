@@ -123,18 +123,33 @@ The full design, with the contracts and the follow-on issues' texts, is
 - **`sealed` is set only after one complete walk finds no row without the
   magic.** A walk follows `LastEvaluatedKey` until the partition ends; a page
   with no unsealed row, or a fresh query from the start, does not end it. The
-  sync pass then calls `/vault/sealed` with its token and, on 204, sets
-  `sealed` on every cached entry for that ClientID. `seal-idle` does the same
-  with `SYNC_ADMIN_SECRET`, for accounts it sealed and for accounts that have
-  no unsealed row left, then drops any key it made; it never needs a user
-  token and never opens a key to mark. A failed mark, or a walk that still
-  finds an unsealed row, leaves `sealed` unset and the next run or sync
-  retries. An account whose entry exists but which still has unsealed rows is
-  marked only by its own next sync, since sealing them needs its key.
+  sync pass then calls `/vault/sealed` with its token. `seal-idle` does the
+  same with `SYNC_ADMIN_SECRET`; it never needs a user token and never opens a
+  key to mark.
+- **`seal-idle` finishes what it starts while it holds the key.** For an
+  account with no entry, the key `/vault/create` returns is held for at most
+  15 minutes; `seal-idle` seals and walks again, as the sync pass does, until
+  one complete walk is clean, then marks, and drops the key on every exit. An
+  account with no unsealed row left is marked with no key at all, so a failed
+  mark is retried by the next run. An account whose entry exists and which
+  still has unsealed rows (including one whose 15 minutes ran out) is not
+  sealed by `seal-idle`, since that needs its existing key, which it never
+  opens; it is counted, logged, and finished by its own next sync. A
+  partition of sealed rows with no entry is reported as sealed without a key
+  and never given a new one: the fix is restoring `vault.json` from backup.
+- **go-sync's `sealed` mark is per account and only goes from false to
+  true.** On a 204 from `/vault/sealed`, or an unwrap that returns
+  `sealed: true`, go-sync records the ClientID as sealed for every token of
+  that account. A later unwrap that read `false`, or a lost 204, never sets
+  it back; `/vault/sealed` never clears the vault's mark, so the retry just
+  sends it again. Only the wipe removes it.
 - **The web viewer lists 200 matches to a page.** It uses the counts'
   base-table `Query` with no `Limit`, filtered to the page's kind, and follows
-  `LastEvaluatedKey` until 200 matches are collected or the partition ends, so
-  a page agrees with the count.
+  `LastEvaluatedKey` until 200 matches are collected or the partition ends.
+  The next page resumes after the last row listed, by its `ClientID` and
+  `ID`, not at the response's `LastEvaluatedKey`. The counts walk the
+  partition to its end too (the viewer issue removes `SyncSummary`'s 60-page
+  cap), so a page agrees with the count.
 - **Brave-style tokens are refused (401) while sealing is on.** They belong to
   no NGP account, so there is no data key for their rows, and unsealed their
   contents and titles would be readable in a table leak.

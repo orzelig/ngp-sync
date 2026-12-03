@@ -301,6 +301,18 @@ A new patch after `0002`, with its code in new files, not extending
     each minute zeroes and drops expired entries.
   - It is never written to Redis, DynamoDB, a file or a log.
   - `Forget(ClientID)` zeroes and drops every entry of an account.
+  - **The `sealed` mark is per ClientID and only ever goes from false to
+    true.** Beside the token entries, go-sync keeps a set of ClientIDs known to
+    be `sealed`. An account is in it once an unwrap returns `sealed: true` or a
+    `/vault/sealed` call returns 204. Whether a request is treated as `sealed`
+    is that set, not the token entry's own copy: an unwrap that read
+    `sealed: false` before the mark and stores its entry after it does not put
+    `false` back, and neither does a lost response. Only the wipe from #24
+    removes a ClientID from the set (it removes the account's rows and its
+    vault entry with it). Removing a device calls `Forget`, which drops the
+    keys and leaves the set alone, since the account is still sealed. The set
+    is memory only; after a restart every unwrap returns the vault's mark
+    again.
 - **Sealing and opening.** A wrapper around the datastore (`ngpseal.Wrap`, one
   line in `server.go`) seals in `InsertSyncEntity`,
   `InsertSyncEntitiesWithServerTags` and `UpdateSyncEntity`, and opens in
@@ -332,10 +344,15 @@ A new patch after `0002`, with its code in new files, not extending
     marks nothing, and the next request starts it again.
   - **The mark.** Only after one complete walk, start to end, has found no row
     without the magic, the pass calls `POST /vault/sealed` (form 1) with the
-    token it runs under. On 204 it sets `sealed` on **every** cache entry for
-    that ClientID, not just its own, so no other device's cached `false`
-    outlives the vault's mark. Any other answer, or no answer, leaves every
-    entry and the vault unmarked, and the next request's pass retries. From
+    token it runs under. On 204 it adds the ClientID to the `sealed` set
+    above, which covers **every** token of that account, not just its own, so
+    no other device's cached `false` and no unwrap that lands later outlives
+    the vault's mark. Any other answer, or no answer, leaves the set as it
+    was. The vault may still have been marked (a 204 lost on the way back),
+    and nothing clears it: the next request's pass walks again and sends
+    `/vault/sealed` again, which answers 204 and leaves the existing mark
+    unchanged, and the next unwrap for that account returns `sealed: true` in
+    any case. From
     then on rows without the magic fail closed for that account, across
     restarts, because the mark is in the vault and every later unwrap returns
     it. An account already `sealed` starts no pass. A new account's first walk
@@ -357,31 +374,47 @@ A new patch after `0002`, with its code in new files, not extending
     (following `LastEvaluatedKey` to its end) for every account partition, and
     walks each partition as the sync pass does. It forwards the operator's own
     `Authorization` header to identity on every call it makes.
-    - **Unsealed rows, no entry:** it asks `/vault/create`. On 201 it seals
-      that account's rows, walks the partition again from the start, and only
-      when one complete walk finds no row without the magic does it call
-      `POST /vault/sealed` (form 2, with the ClientID). Then it drops the key,
-      whatever the mark's answer was.
+    - **Unsealed rows, no entry:** it asks `/vault/create`. On 201 it does
+      what the sync pass does with the key it now holds: it seals the rows it
+      finds without the magic, walks the partition again from the start, and
+      repeats until one complete walk finds no row without the magic, or
+      until 15 minutes have passed since the 201 (the same bound as a cached
+      key). A rejected or failed conditional update is retried by the next
+      walk of the same run, while the key is still held. Only after a clean
+      walk does it call `POST /vault/sealed` (form 2, with the ClientID). It
+      drops the key on every exit: after the mark, after a failed mark, and
+      when the 15 minutes end with a row still unsealed. That last case is
+      counted as "unsealed after a failure" and logged with the ClientID and
+      the number of rows left, because the next run finds an entry and cannot
+      seal them (below); only the account's own next sync, or a person, can
+      finish it.
     - **Unsealed rows, an entry exists** (`/vault/create` answers 409): it
       skips the account. It cannot seal those rows without opening the key,
       which it never does; the account's next sync finishes the job and marks
-      it.
+      it. The run counts it as skipped, so an operator sees it.
     - **No unsealed rows** (a pass that sealed everything and then lost its
       mark, a key that lapsed before the last walk, or an account already
       marked): it calls `POST /vault/sealed` (form 2), which leaves an
-      existing mark unchanged. No key is created, opened or held. On 404
-      `entry` (a user record that has not synced since the lock, with nothing
-      to seal) it counts the account as having nothing to mark; its first
-      sync creates the entry and marks it.
+      existing mark unchanged. No key is created, opened or held.
+    - **Sealed rows, no entry** (404 `entry` from `/vault/sealed`): the
+      partition holds rows with the magic, and the vault has no key for them.
+      That only happens when `vault.json` was lost or restored from a copy
+      older than the account's entry, since an entry is removed only by
+      account deletion, after the wipe has removed the rows. It reports the
+      partition as **sealed without a key**, logs the ClientID, and does
+      nothing else: it never calls `/vault/create` for it and never marks it.
+      A new key would not open those rows. The way back is the runbook's:
+      restore `vault.json` from its backup before that account syncs again.
     - **No user record** (404 from `/vault/create`, or 404 `account` from
       `/vault/sealed`): it reports the partition as an orphan.
     - A mark that fails leaves `sealed` unset; the account is counted as
-      unmarked and the next run retries it. A walk that still finds a row
-      without the magic leaves `sealed` unset.
-    - When a mark returns 204, go-sync sets `sealed` on every cache entry for
-      that ClientID, as the sync pass does.
+      unmarked and the next run, finding no unsealed row, marks it with no
+      key.
+    - When a mark returns 204, go-sync adds the ClientID to its `sealed` set,
+      as the sync pass does.
     - It answers with the counts of each case: sealed and marked, marked
-      only, skipped, unmarked after a failure, and orphans.
+      only, skipped, unmarked after a failure, unsealed after a failure,
+      sealed without a key, and orphans.
   - The wipe from #24 also calls `Forget` for the wiped account.
 - **Configuration.** `VAULT_URL=http://identity:8302` and
   `VAULT_INTERNAL_SECRET` on `gosync`, both required by compose.
@@ -444,14 +477,29 @@ account record.
   every type and could return a short or empty page while the partition still
   holds more of this kind. **A page lists 200 matches** (rows of the page's
   kind that are not `Deleted`): identity keeps following `LastEvaluatedKey`
-  until it has collected 200 or the partition ends, and the next page starts
-  after the last row it listed. It does not use
-  `ClientIDDataTypeMtimeIndex`, which projects only `Folder` besides its keys
-  (`gosync/table.json`) and has no `Specifics`. Deleted rows are skipped, as
-  for the counts. It opens sealed rows with the account's data key; a row
-  without the magic is read as it is only while the entry is not `sealed`, and
-  otherwise counted as "could not be shown". go-sync stays the only writer
-  (ADR 0008).
+  until it has collected 200 or the partition ends.
+  - **The next page resumes after the 200th row listed, not at the
+    response's `LastEvaluatedKey`.** One response can hold more than 200 rows
+    of the page's kind, and its `LastEvaluatedKey` is the last row DynamoDB
+    read, which can sit past the 200th. The page's "next" link carries the
+    base-table key of the last row listed, its `ClientID` and `ID`
+    (`gosync/table.json`), and the next page's first `Query` passes that as
+    `ExclusiveStartKey`. The `ClientID` in it is checked against the
+    session's own before the query runs; a mismatch is 400.
+  - **The counts and the lists walk the same rows to the end.**
+    `SyncSummary` stops after 60 pages today (`identity/dynamo.go`), so past
+    60 pages its counts and a walk to the end of the partition disagree. The
+    viewer issue removes that cap: `SyncSummary` follows `LastEvaluatedKey`
+    until the partition ends, like the lists and the seal pass, and the counts
+    on `/account/data` and the account page both come from it.
+    `identity/dynamo.go` is under Human review, so that change waits for Or
+    like the rest of the file.
+  - It does not use `ClientIDDataTypeMtimeIndex`, which projects only
+    `Folder` besides its keys (`gosync/table.json`) and has no `Specifics`.
+    Deleted rows are skipped, as for the counts. It opens sealed rows with the
+    account's data key; a row without the magic is read as it is only while
+    the entry is not `sealed`, and otherwise counted as "could not be shown".
+    go-sync stays the only writer (ADR 0008).
 - **Decoding.** Identity stays standard-library only. A small protobuf wire
   reader (`identity/pbwire.go`) reads just the fields the pages show, with
   field numbers taken from go-sync's `schema/protobuf/sync_pb/*.proto` at
@@ -619,8 +667,10 @@ A person or the board places #29, #30 and #31 in Build; their Dependencies
 sections hold them until what they wait for has shipped. Their bodies were
 written from the first version of this document, before the review rounds
 that added nonce and tag rules, `/vault/sealed` and its operator form, the
-complete walk before any mark, the mark on every cache entry, the viewer's
-200-match pages, the admin-secret check on `/vault/create`, idempotent destroy
+complete walk before any mark, the per-account `sealed` set in go-sync's
+cache, `seal-idle`'s repeated walks and its "sealed without a key" report, the
+viewer's 200-match pages resuming after the last row listed, the counts with
+no 60-page cap, the admin-secret check on `/vault/create`, idempotent destroy
 and the single check-then-insert. Where an
 issue body and this document differ, this document is the contract.
 
@@ -740,6 +790,9 @@ For the build issues, not this one:
   deploying.
 - Existing rows are sealed in place with no loss and no re-download. A failed
   step leaves rows as they were.
+- A partition that `seal-idle` reports as sealed without a key means
+  `vault.json` is missing entries. The runbook says to restore it from its
+  backup before that account syncs again; a new key never opens those rows.
 - Rolling go-sync back to a build without `0003` after rows are sealed would
   serve sealed bytes to devices as broken items, so the runbook forbids it and
   says how to check for sealed rows first.
@@ -784,6 +837,12 @@ row. And, from the review of this design:
 - Two tokens of one account are cached; after one pass's `/vault/sealed`
   returns 204, both cache entries are `sealed`, and a row without the magic
   fails for either token. A failed mark leaves both unset.
+- An unwrap that read `sealed: false` before the mark and stores its cache
+  entry after the 204 is still treated as `sealed`. A 204 lost on the way back
+  leaves the vault marked and go-sync's set unchanged; the next pass sends
+  `/vault/sealed` again, gets 204, the vault's mark is unchanged, and the
+  account is then `sealed` for every token. Removing a device (`Forget`)
+  leaves the account `sealed`.
 - `seal-idle` over an idle account with no entry creates its key, seals its
   rows, sets `sealed` with `SYNC_ADMIN_SECRET` after a complete walk, and
   drops the key; a row without the magic written afterwards then fails the
@@ -791,10 +850,26 @@ row. And, from the review of this design:
   an unmarked entry marks it without creating or opening a key. A mark that
   fails, or a walk that still finds a row without the magic, leaves `sealed`
   unset.
+- `seal-idle` over an idle account with no entry, where the first
+  conditional update of one row is rejected, retries that row in the same run
+  with the key it still holds, marks the account only after a later walk is
+  clean, and holds no key when it returns. When every update keeps failing
+  until the 15 minutes end, it drops the key, leaves `sealed` unset, and
+  counts the account as unsealed after a failure.
+- `seal-idle` over a partition whose rows all carry the magic and which has
+  no vault entry reports it as sealed without a key, calls `/vault/create`
+  never, and leaves the vault file unchanged.
 - `/vault/sealed` with `SYNC_ADMIN_SECRET` and a token body, or with
   `VAULT_INTERNAL_SECRET` and a ClientID body, answers 400 and marks nothing;
   neither form's answer carries a key.
 - A viewer page over a partition of 300 bookmark rows followed by 50 history
   rows lists all 50 history rows, matching the count.
+- A viewer over 450 bookmark rows, served by a DynamoDB stub whose first
+  response holds rows 1 to 250, lists rows 1 to 200 on the first page, 201 to
+  400 on the second and 401 to 450 on the third, with no row skipped or
+  repeated; the second page's `ExclusiveStartKey` is row 200's `ClientID` and
+  `ID`. A "next" key naming another ClientID answers 400.
+- The counts over a partition longer than 60 Query pages include every row,
+  and equal the number of rows the lists show.
 - The production `gosync` service in `docker-compose.yml` does not name
   `NGP_SEAL`.
