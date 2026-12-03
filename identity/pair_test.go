@@ -658,12 +658,12 @@ func TestAccountSyncNoteMatchesPrivacy(t *testing.T) {
 			t.Fatal(err)
 		}
 		page := b.String()
-		for _, bad := range []string{"readable only", "at rest"} {
+		for _, bad := range []string{"readable only", "at rest", "passphrase", "can&rsquo;t read it", "Choose which types"} {
 			if strings.Contains(page, bad) {
 				t.Errorf("SyncOK=%v: the page says %q", v.SyncOK, bad)
 			}
 		}
-		for _, want := range []string{"encrypted in transit", "With a sync passphrase set in the browser, we can&rsquo;t read it."} {
+		for _, want := range []string{"encrypted in transit", "It isn&rsquo;t end-to-end encrypted, so NGP&rsquo;s server can read it."} {
 			if !strings.Contains(page, want) {
 				t.Errorf("SyncOK=%v: the page lacks %q", v.SyncOK, want)
 			}
