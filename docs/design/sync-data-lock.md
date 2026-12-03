@@ -120,7 +120,9 @@ fixed nonce exists only in the test; production code takes no nonce as input.
   - A data key is 32 random bytes, created the first time one is asked for with
     a valid sign-in (see "Creating a data key" below).
   - `sealed` is the time go-sync reported that the account has no row left
-    without the magic (`POST /vault/sealed`, below); empty until then. It is
+    without the magic (`POST /vault/sealed`, below), either from the
+    account's own seal pass or from the operator's `seal-idle`; empty until
+    then. It is
     kept in the vault, not the sync table, because a table writer could delete
     a marker kept there.
 - **`cutover` is written once.** It is set when the file is first created and
@@ -136,8 +138,9 @@ fixed nonce exists only in the test; production code takes no nonce as input.
   file. The key is returned only after the save has renamed into place; if the
   save fails the entry is dropped from memory and the answer is 503, so no row
   is ever sealed with a key the vault does not hold. Two racing callers
-  therefore always end with one stored key: the one that loses the race reads
-  the winner's.
+  therefore always end with one stored key. What the loser gets depends on
+  which route it came by: an unwrap that loses reads the stored key; a create
+  that loses answers 409 with an empty body, and never receives the key.
 - **Master key:** `VAULT_MASTER_KEY=<version>:<64 hex>`, in identity's
   environment only.
   - Identity refuses to start the vault when the key is malformed or equals
@@ -241,17 +244,38 @@ Authorization: Bearer <SYNC_ADMIN_SECRET>
   so create cannot hand out a second key for rows already sealed.
 
 ```
-POST http://identity:8302/vault/sealed        (go-sync's seal pass, when it finds no unsealed row)
+POST http://identity:8302/vault/sealed        (a seal pass, after a complete walk finds no unsealed row)
+
+Form 1, go-sync's seal pass for a syncing account:
 Authorization: Bearer <VAULT_INTERNAL_SECRET>
 {"token":"<the access token the pass is running under>"}
 
+Form 2, the operator's seal-idle step:
+Authorization: Bearer <SYNC_ADMIN_SECRET>
+{"client_id":"<64 hex>"}
+
 204    the entry now records `sealed` (unchanged if it already did)
+404 `account`   form 2 only: no user record has that ClientID
+404 `entry`     form 2 only: the user record exists but has no entry
+400    the body is not the form its bearer calls for
+401    any other bearer
 ```
 
-It runs the same checks as `/vault/unwrap`, in the same order and with the
-same answers, and then sets `sealed` on the account's entry under the vault's
-mutex. It never clears it. Only account deletion, which removes the entry,
-does.
+- The bearer picks the form. With `VAULT_INTERNAL_SECRET` the body must carry
+  a token, and the route runs the same checks as `/vault/unwrap`, in the same
+  order and with the same answers. With `SYNC_ADMIN_SECRET` the body must
+  carry a ClientID, which must belong to a user record and have an entry. A
+  body of the other form is 400; nothing is marked.
+- Either form then sets `sealed` on the account's entry under the vault's
+  mutex. It never clears it. Only account deletion, which removes the entry,
+  does.
+- **Marking returns no data key and never unwraps one.** Its answers have no
+  body. Form 2 exists so that an account that never syncs again is still
+  marked, without a user token and without opening its key: `/vault/create`
+  on 409 still returns nothing.
+- The caller sends it only after one complete walk of the account's partition
+  has found no row without the magic (below). Identity cannot check that
+  itself; the rule is on the caller, and the tests below hold it there.
 
 ## go-sync: `gosync/0003-ngp-seal.patch`
 
@@ -290,23 +314,35 @@ A new patch after `0002`, with its code in new files, not extending
     a log line saying the magic is missing.
 - **Sealing rows from before the lock.** After a request is served, go-sync
   starts one background pass for that account, with the key it already holds.
-  - It queries the partition for rows that have `Specifics` not beginning with
-    the magic, 200 at a time, and seals each with a conditional update
-    (`Version` and `Mtime` unchanged since it was read). `Version` and `Mtime`
-    are not bumped, so no device downloads anything again.
+  - It **walks** the partition: a `Query` on `ClientID`, read a page at a time
+    (200 rows to a page), following `LastEvaluatedKey` from one page to the
+    next the way `SyncSummary` does (`identity/dynamo.go`), until a response
+    comes back with no `LastEvaluatedKey`. A page that holds no row without
+    the magic says nothing about the rest of the partition, and a fresh query
+    with no start key only reads the sealed prefix again, so neither ends the
+    walk.
+  - Each row without the magic is sealed with a conditional update (`Version`
+    and `Mtime` unchanged since it was read). `Version` and `Mtime` are not
+    bumped, so no device downloads anything again.
   - A row that changed in between is skipped, since the commit that changed it
     sealed it. A failed update leaves the row exactly as it was.
-  - The pass repeats until a query finds none, or until the key lapses. One
-    pass per account at a time.
-  - When a query finds none, the pass calls `POST /vault/sealed` with the
-    token it runs under, and marks the cached entry `sealed`. From then on
-    rows without the magic fail closed for that account, across restarts,
-    because the mark is in the vault. An account already `sealed` starts no
-    pass. A new account's first pass finds no rows and is marked at once.
-  - `seal-idle` has no user token, so it does not mark an account. The
-    account's next sync starts a pass, which finds no unsealed row and marks
-    it; until that pass, a row without the magic in that account would still
-    be read.
+  - The pass walks again from the start of the partition until one complete
+    walk finds no row without the magic, or until the key lapses. One pass per
+    account at a time. A pass the key outlives is not finished: it stops,
+    marks nothing, and the next request starts it again.
+  - **The mark.** Only after one complete walk, start to end, has found no row
+    without the magic, the pass calls `POST /vault/sealed` (form 1) with the
+    token it runs under. On 204 it sets `sealed` on **every** cache entry for
+    that ClientID, not just its own, so no other device's cached `false`
+    outlives the vault's mark. Any other answer, or no answer, leaves every
+    entry and the vault unmarked, and the next request's pass retries. From
+    then on rows without the magic fail closed for that account, across
+    restarts, because the mark is in the vault and every later unwrap returns
+    it. An account already `sealed` starts no pass. A new account's first walk
+    finds no rows and is marked at once.
+  - Until the mark, a row without the magic is read as it is. That is the cost
+    of reading pre-lock rows without loss, and it lasts until the walk above
+    or `seal-idle` below has marked the account.
 - **Admin routes, on `:8296` with `SYNC_ADMIN_SECRET`** (the listener from
   #24). ADR 0008 says that listener answers only `POST /admin/account/delete`;
   this design replaces that clause: it answers that route and the two below,
@@ -317,11 +353,35 @@ A new patch after `0002`, with its code in new files, not extending
     Identity calls it after removing a device and after "remove all". If the
     call fails the removal still stands, and the key lapses within 15 minutes;
     the removed device's next unwrap is refused in any case.
-  - `POST /admin/vault/seal-idle`, run by the operator, scans the table for
-    accounts that still have unsealed rows. For each it asks `/vault/create`,
-    forwarding the operator's own `Authorization` header: on 201 it seals that account's rows and drops the key; on 409 it skips the
-    account (its next sync finishes the job); on 404 it reports the partition
-    as an orphan. It answers with the counts of each.
+  - `POST /admin/vault/seal-idle`, run by the operator, scans the whole table
+    (following `LastEvaluatedKey` to its end) for every account partition, and
+    walks each partition as the sync pass does. It forwards the operator's own
+    `Authorization` header to identity on every call it makes.
+    - **Unsealed rows, no entry:** it asks `/vault/create`. On 201 it seals
+      that account's rows, walks the partition again from the start, and only
+      when one complete walk finds no row without the magic does it call
+      `POST /vault/sealed` (form 2, with the ClientID). Then it drops the key,
+      whatever the mark's answer was.
+    - **Unsealed rows, an entry exists** (`/vault/create` answers 409): it
+      skips the account. It cannot seal those rows without opening the key,
+      which it never does; the account's next sync finishes the job and marks
+      it.
+    - **No unsealed rows** (a pass that sealed everything and then lost its
+      mark, a key that lapsed before the last walk, or an account already
+      marked): it calls `POST /vault/sealed` (form 2), which leaves an
+      existing mark unchanged. No key is created, opened or held. On 404
+      `entry` (a user record that has not synced since the lock, with nothing
+      to seal) it counts the account as having nothing to mark; its first
+      sync creates the entry and marks it.
+    - **No user record** (404 from `/vault/create`, or 404 `account` from
+      `/vault/sealed`): it reports the partition as an orphan.
+    - A mark that fails leaves `sealed` unset; the account is counted as
+      unmarked and the next run retries it. A walk that still finds a row
+      without the magic leaves `sealed` unset.
+    - When a mark returns 204, go-sync sets `sealed` on every cache entry for
+      that ClientID, as the sync pass does.
+    - It answers with the counts of each case: sealed and marked, marked
+      only, skipped, unmarked after a failure, and orphans.
   - The wipe from #24 also calls `Forget` for the wiped account.
 - **Configuration.** `VAULT_URL=http://identity:8302` and
   `VAULT_INTERNAL_SECRET` on `gosync`, both required by compose.
@@ -379,7 +439,13 @@ account record.
   the counts (`SyncSummary` in `identity/dynamo.go`): a base-table `Query` on
   `ClientID = :c`, here with a `FilterExpression` on `DataType` for the page's
   kind and a projection of `ID`, `DataType`, `Deleted`, `Mtime`, `Specifics`,
-  `Name` and `NonUniqueName`, 200 items to a page. It does not use
+  `Name` and `NonUniqueName`. Like `SyncSummary` it sets no `Limit`:
+  DynamoDB applies `Limit` before the filter, so a limit would count rows of
+  every type and could return a short or empty page while the partition still
+  holds more of this kind. **A page lists 200 matches** (rows of the page's
+  kind that are not `Deleted`): identity keeps following `LastEvaluatedKey`
+  until it has collected 200 or the partition ends, and the next page starts
+  after the last row it listed. It does not use
   `ClientIDDataTypeMtimeIndex`, which projects only `Folder` besides its keys
   (`gosync/table.json`) and has no `Specifics`. Deleted rows are skipped, as
   for the counts. It opens sealed rows with the account's data key; a row
@@ -551,9 +617,11 @@ acceptance criteria and Expected paths.
 
 A person or the board places #29, #30 and #31 in Build; their Dependencies
 sections hold them until what they wait for has shipped. Their bodies were
-written from the first version of this document, before the review round
-that added nonce and tag rules, `/vault/sealed`, the admin-secret check on
-`/vault/create`, idempotent destroy and the single check-then-insert. Where an
+written from the first version of this document, before the review rounds
+that added nonce and tag rules, `/vault/sealed` and its operator form, the
+complete walk before any mark, the mark on every cache entry, the viewer's
+200-match pages, the admin-secret check on `/vault/create`, idempotent destroy
+and the single check-then-insert. Where an
 issue body and this document differ, this document is the contract.
 
 For a person to file, since the crew gets 403 on both repositories (texts
@@ -697,8 +765,10 @@ row. And, from the review of this design:
 - Sealing the same item twice gives two different nonces, and a row with a
   changed tag, nonce or aad is refused before any of it is parsed.
 - `/vault/create` with `VAULT_INTERNAL_SECRET` answers 401 and creates nothing.
-- Two concurrent first unwraps (and an unwrap racing a create) for one
-  ClientID end with one stored entry, and both callers get its key.
+- Two concurrent first unwraps for one ClientID end with one stored entry, and
+  both callers get its key. An unwrap racing a create ends with one stored
+  entry: the unwrap caller gets its key, and a create that loses answers 409
+  with an empty body and gets no key.
 - A failed vault save returns no key and leaves no entry.
 - A `vault.json` with a missing or zero `cutover` does not start the vault, and
   rotation keeps `cutover` unchanged.
@@ -707,5 +777,24 @@ row. And, from the review of this design:
   delete.
 - After `/vault/sealed`, a row without the magic fails the sync request and is
   counted as "could not be shown" in the viewer; before it, the row is read.
+- The sync pass over 200 sealed rows followed by one unsealed row (so the
+  first page holds no unsealed row and `LastEvaluatedKey` is set) does not
+  call `/vault/sealed` until the unsealed row is sealed; if the key lapses
+  first, that row stays readable and `sealed` stays unset.
+- Two tokens of one account are cached; after one pass's `/vault/sealed`
+  returns 204, both cache entries are `sealed`, and a row without the magic
+  fails for either token. A failed mark leaves both unset.
+- `seal-idle` over an idle account with no entry creates its key, seals its
+  rows, sets `sealed` with `SYNC_ADMIN_SECRET` after a complete walk, and
+  drops the key; a row without the magic written afterwards then fails the
+  account's next sync. `seal-idle` over an account with no unsealed rows and
+  an unmarked entry marks it without creating or opening a key. A mark that
+  fails, or a walk that still finds a row without the magic, leaves `sealed`
+  unset.
+- `/vault/sealed` with `SYNC_ADMIN_SECRET` and a token body, or with
+  `VAULT_INTERNAL_SECRET` and a ClientID body, answers 400 and marks nothing;
+  neither form's answer carries a key.
+- A viewer page over a partition of 300 bookmark rows followed by 50 history
+  rows lists all 50 history rows, matching the count.
 - The production `gosync` service in `docker-compose.yml` does not name
   `NGP_SEAL`.

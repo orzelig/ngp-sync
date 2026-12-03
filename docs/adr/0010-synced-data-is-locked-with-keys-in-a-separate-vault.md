@@ -61,7 +61,7 @@ The full design, with the contracts and the follow-on issues' texts, is
   drifting.
 - **The vault is `vault.json` in identity, with its own master key.** It sits
   on `identity_data`, one entry per account keyed by sync ClientID,
-  `{v, wrapped, created}`, each data key wrapped by `VAULT_MASTER_KEY`
+  `{v, wrapped, created, sealed}`, each data key wrapped by `VAULT_MASTER_KEY`
   (`<version>:<64 hex>`) with aad `"ngp-vault|" + ClientID + "|" + v`.
   `VAULT_MASTER_KEY` is in identity's environment only: never in go-sync's,
   never committed, and different from `SYNC_JWT_SECRET`, `SYNC_ADMIN_SECRET`
@@ -71,7 +71,8 @@ The full design, with the contracts and the follow-on issues' texts, is
 - **One data key per account, ever.** The first unwrap and `/vault/create`
   share one check-then-insert under the vault's mutex, and a key is returned
   only after the save that holds it has succeeded, so two racing callers end
-  with one stored key.
+  with one stored key. An unwrap that loses the race reads the stored key; a
+  create that loses answers 409 with an empty body.
 - **The master key is versioned for rotation.** Each entry records the version
   that wrapped it. Rotation sets the new key and `VAULT_MASTER_KEY_OLD`, and
   identity re-wraps at start; it never touches or wipes synced data. **Cloud
@@ -86,8 +87,11 @@ The full design, with the contracts and the follow-on issues' texts, is
   `device` (the token's `dev` names no device of the account); 403 `legacy`
   (below); 503 vault not configured or entry unreadable. go-sync turns 401 and
   403 into a 401 to the device, and 503 or no answer into a 503, and never
-  writes an unsealed row. The same listener answers `POST /vault/sealed` (same
-  secret and checks, records that the account's seal pass has finished) and
+  writes an unsealed row. The same listener answers `POST /vault/sealed`,
+  which records that the account's seal pass has finished, returns no key and
+  never unwraps one; it takes either `VAULT_INTERNAL_SECRET` with a token and
+  unwrap's checks (go-sync's sync pass) or `SYNC_ADMIN_SECRET` with a ClientID
+  (the operator's `seal-idle`), and
   `POST /vault/create`, which is authorized by `SYNC_ADMIN_SECRET`, never by
   `VAULT_INTERNAL_SECRET`, because it mints a key with no user token.
 - **go-sync's admin listener answers three routes.** ADR 0008 says the `:8296`
@@ -116,6 +120,21 @@ The full design, with the contracts and the follow-on issues' texts, is
   was. Accounts that never sync again are sealed by an operator step
   (`POST /admin/vault/seal-idle` calling `POST /vault/create`), which creates a
   key only for an account with no entry and **never opens an existing key**.
+- **`sealed` is set only after one complete walk finds no row without the
+  magic.** A walk follows `LastEvaluatedKey` until the partition ends; a page
+  with no unsealed row, or a fresh query from the start, does not end it. The
+  sync pass then calls `/vault/sealed` with its token and, on 204, sets
+  `sealed` on every cached entry for that ClientID. `seal-idle` does the same
+  with `SYNC_ADMIN_SECRET`, for accounts it sealed and for accounts that have
+  no unsealed row left, then drops any key it made; it never needs a user
+  token and never opens a key to mark. A failed mark, or a walk that still
+  finds an unsealed row, leaves `sealed` unset and the next run or sync
+  retries. An account whose entry exists but which still has unsealed rows is
+  marked only by its own next sync, since sealing them needs its key.
+- **The web viewer lists 200 matches to a page.** It uses the counts'
+  base-table `Query` with no `Limit`, filtered to the page's kind, and follows
+  `LastEvaluatedKey` until 200 matches are collected or the partition ends, so
+  a page agrees with the count.
 - **Brave-style tokens are refused (401) while sealing is on.** They belong to
   no NGP account, so there is no data key for their rows, and unsealed their
   contents and titles would be readable in a table leak.
