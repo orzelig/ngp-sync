@@ -87,9 +87,12 @@ Delete the account by hand, in the same order as the page.
    ```
 
    A 200 answer is `{"account_id":…,"deleted_items":N,"deleted_at":…}`.
-2. **Only after a 200, remove the user and its refresh tokens** from identity's
-   store (`/data/identity.json` in the `identity_data` volume), as for a
-   "contact us" deletion today. Then restart identity.
+2. **Only after a 200, remove the user, its refresh tokens and its
+   `web_sign_ins` entries (match on `x_id`)** from identity's store
+   (`/data/identity.json` in the `identity_data` volume), as for a "contact us"
+   deletion today. Then restart identity. A web sign-in left behind no longer
+   signs anyone in, but the privacy page says deleting the account removes it
+   (ADR 0014).
 
 Never delete the account's rows in DynamoDB directly, and never use
 `ClearServerData` or `DisableSyncChain`. They leave the account disabled for

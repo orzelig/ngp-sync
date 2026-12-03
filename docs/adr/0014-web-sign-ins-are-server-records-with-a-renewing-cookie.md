@@ -90,6 +90,19 @@ to mean a cookie that is set again while it is in use.
   reaches users before Or deploys identity. If Or calls it material, it can
   still be posted 14 days ahead before the deploy.
 
+## Deploy and rollback
+
+- **Deploy.** `identity.json` gains `web_sign_ins`. A file without it loads
+  unchanged, and nothing is rewritten at start. Everyone signed in on the web
+  is signed out once and logs in with X again. Linked devices and sync are not
+  affected. No new environment variable is needed, and `SYNC_JWT_SECRET` is not
+  rotated.
+- **Rollback.** A build from before this ADR drops `web_sign_ins` on its next
+  save and reads only `ngp_session`, so a `__Host-ngp_session` left in a
+  browser is ignored and people log in once more. Rolling forward again signs
+  them out once more, and `withSession` expires the old build's leftover
+  `ngp_session`. No synced data is involved either way.
+
 ## What this rules out
 
 - **`Domain=ngp.one`.** Every subdomain, sync.ngp.one and any future one
