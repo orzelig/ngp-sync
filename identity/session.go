@@ -186,8 +186,15 @@ func (a *App) sessionCookieValue(r *http.Request) (id string, loginAt int64, ok 
 // day, and the login time never moves. Under https it also expires a leftover
 // ngp_session, so the browser holds one cookie. A failed save is logged and
 // the request goes on, without a renewal.
+//
+// A response that carries a cookie set here is never cacheable: the wrapper
+// forces Cache-Control: private, no-store as the header is sent, so a
+// handler's own Cache-Control (GET /avatar/{xid} is public for a day) cannot
+// put a working sign-in into a shared cache. A response with no cookie from
+// here keeps the handler's Cache-Control.
 func (a *App) withSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setCookie := false
 		if key, _, ok := a.currentWebSignIn(r); ok {
 			changed, err := a.store.TouchWebSignIn(key)
 			if err != nil {
@@ -195,6 +202,7 @@ func (a *App) withSession(next http.Handler) http.Handler {
 			} else if changed {
 				if c, err := r.Cookie(a.sessionCookieName()); err == nil {
 					a.putSessionCookie(w, c.Value)
+					setCookie = true
 				}
 			}
 		}
@@ -209,11 +217,49 @@ func (a *App) withSession(next http.Handler) http.Handler {
 					SameSite: http.SameSiteLaxMode,
 					MaxAge:   -1,
 				})
+				setCookie = true
 			}
 		}
-		next.ServeHTTP(w, r)
+		if !setCookie {
+			next.ServeHTTP(w, r)
+			return
+		}
+		nw := &noStoreWriter{ResponseWriter: w}
+		next.ServeHTTP(nw, r)
+		nw.force() // a handler that wrote nothing: the server sends this header
 	})
 }
+
+// noStoreWriter forces Cache-Control: private, no-store on the response as
+// its header is sent, whether WriteHeader or Write sends it, and when the
+// handler sent nothing at all.
+type noStoreWriter struct {
+	http.ResponseWriter
+	sent bool
+}
+
+func (w *noStoreWriter) force() {
+	if !w.sent {
+		w.ResponseWriter.Header().Set("Cache-Control", "private, no-store")
+	}
+}
+
+func (w *noStoreWriter) WriteHeader(code int) {
+	w.force()
+	if code >= 200 { // a 1xx is informational; the final header is still to come
+		w.sent = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noStoreWriter) Write(b []byte) (int, error) {
+	w.force()
+	w.sent = true
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (w *noStoreWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 // currentAccount reports whether a session or access token for xid, issued at
 // issuedAt (unix seconds), belongs to the account that exists now: xid has a

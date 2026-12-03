@@ -613,6 +613,9 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The page holds the sign-in list and the account's CSRF token: no
+	// browser or cache keeps it past log out.
+	w.Header().Set("Cache-Control", "no-store")
 	_ = accountTmpl.Execute(w, accountView{
 		Username:  u.Username,
 		AvatarURL: avatar,

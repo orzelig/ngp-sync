@@ -275,6 +275,70 @@ func TestWebSignInRenews(t *testing.T) {
 	}
 }
 
+// A response withSession adds a cookie to is private, no-store, whatever the
+// handler set (GET /avatar/{xid} sets public for a day), so no shared cache
+// keeps a working sign-in. A response with no cookie from withSession keeps
+// the handler's Cache-Control.
+func TestWebSignInCookieNeverPubliclyCached(t *testing.T) {
+	e := newTestApp(t)
+	e.app.cfg.BaseURL = "https://id.ngp.one"
+	const public = "public, max-age=86400"
+	handlers := map[string]http.Handler{
+		// Like png.Encode: the first Write sends the header.
+		"Write": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", public)
+			_, _ = w.Write([]byte("png"))
+		}),
+		"WriteHeader": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", public)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("png"))
+		}),
+		"nothing": http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", public)
+		}),
+	}
+	serve := func(h http.Handler, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("GET", "/avatar/"+testXID, nil)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		e.app.withSession(h).ServeHTTP(rec, req)
+		return rec
+	}
+	for name, h := range handlers {
+		// A renewal.
+		c, _ := e.signInAs(testXID, time.Now().Add(-2*day), time.Now().Add(-day))
+		rec := serve(h, c)
+		cs := setCookies(t, rec)
+		if len(cs) != 1 || cs[0].Name != c.Name || cs[0].Value != c.Value {
+			t.Errorf("%s, renewal: cookie %v", name, rec.Header().Values("Set-Cookie"))
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+			t.Errorf("%s, renewal: Cache-Control %q", name, cc)
+		}
+
+		// Only a leftover ngp_session to expire.
+		rec = serve(h, &http.Cookie{Name: "ngp_session", Value: "x"})
+		if !cleared(setCookies(t, rec), "ngp_session") {
+			t.Errorf("%s, leftover: cookie %v", name, rec.Header().Values("Set-Cookie"))
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "private, no-store" {
+			t.Errorf("%s, leftover: Cache-Control %q", name, cc)
+		}
+
+		// The same sign-in again the same day: no cookie, the handler's header.
+		rec = serve(h, c)
+		if n := len(rec.Header().Values("Set-Cookie")); n != 0 {
+			t.Errorf("%s, same day: %d Set-Cookie lines", name, n)
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != public {
+			t.Errorf("%s, same day: Cache-Control %q, want %q", name, cc, public)
+		}
+	}
+}
+
 // 7: a sign-in from 20 days ago, renewed today, still cannot Add a phone;
 // logging in again in that browser can.
 func TestWebSignInDay20CannotAddPhone(t *testing.T) {
@@ -583,6 +647,9 @@ func TestAccountPageListsWebSignIns(t *testing.T) {
 	rec := e.get("/account", c)
 	if rec.Code != 200 {
 		t.Fatalf("GET /account: %d", rec.Code)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("GET /account Cache-Control %q, want no-store", cc)
 	}
 	page := rec.Body.String()
 	if !strings.Contains(page, "Web sign-ins (2)") {

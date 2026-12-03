@@ -45,6 +45,12 @@ to mean a cookie that is set again while it is in use.
   the login time never moves. A record unused for more than 400 days is treated
   as gone, and the janitor deletes it. An account keeps at most 50 records, and
   one more drops the least recently used.
+- **A response that carries the cookie is never cacheable.** When
+  `withSession` sets a cookie (a renewal, or expiring a leftover
+  `ngp_session`), the response goes out with `Cache-Control: private,
+  no-store`, whatever the handler set: `GET /avatar/{xid}` is public for a day,
+  and a shared cache must never keep a working sign-in. The account page,
+  which lists the sign-ins and holds the CSRF token, is always `no-store`.
 - **Revocation needs no secret rotation.** Log out, Remove
   (`POST /account/signin/remove`), Sign out everywhere
   (`POST /account/signin/remove-all`) and Delete my account delete records, and
