@@ -73,6 +73,16 @@ The full design, with the contracts and the follow-on issues' texts, is
   only after the save that holds it has succeeded, so two racing callers end
   with one stored key. An unwrap that loses the race reads the stored key; a
   create that loses answers 409 with an empty body.
+- **No key is made for a partition that already holds a sealed row.** An
+  account with sealed rows is not assumed to have an entry: a lost or older
+  `vault.json` breaks that. Before either creator makes a key, identity probes
+  the account's partition for a row whose `Specifics` begins with the magic.
+  If one is there and the entry is missing, `/vault/unwrap` and
+  `/vault/create` answer 503 for that ClientID, write no entry and return no
+  key, and identity logs it as sealed without a key. The sync request writes
+  nothing and marks nothing, and restoring `vault.json` from its backup still
+  opens the sealed rows. A probe that fails or runs past 30 seconds answers
+  503 too.
 - **The master key is versioned for rotation.** Each entry records the version
   that wrapped it. Rotation sets the new key and `VAULT_MASTER_KEY_OLD`, and
   identity re-wraps at start; it never touches or wipes synced data. **Cloud
@@ -85,7 +95,8 @@ The full design, with the contracts and the follow-on issues' texts, is
   POST; 401 `internal`; 400 bad body; 401 `token` (signature, expiry,
   audience, subject); 403 `account` (no user record, a deleted account); 403
   `device` (the token's `dev` names no device of the account); 403 `legacy`
-  (below); 503 vault not configured or entry unreadable. go-sync turns 401 and
+  (below); 503 vault not configured or entry unreadable, or no entry and the
+  partition already holds a sealed row (below). go-sync turns 401 and
   403 into a 401 to the device, and 503 or no answer into a 503, and never
   writes an unsealed row. The same listener answers `POST /vault/sealed`,
   which records that the account's seal pass has finished, returns no key and
@@ -134,22 +145,38 @@ The full design, with the contracts and the follow-on issues' texts, is
   mark is retried by the next run. An account whose entry exists and which
   still has unsealed rows (including one whose 15 minutes ran out) is not
   sealed by `seal-idle`, since that needs its existing key, which it never
-  opens; it is counted, logged, and finished by its own next sync. A
-  partition of sealed rows with no entry is reported as sealed without a key
-  and never given a new one: the fix is restoring `vault.json` from backup.
+  opens; it is counted, logged, and finished by its own next sync, which is
+  the only thing that finishes it. **Any partition that already holds a row
+  with the magic** is never given `/vault/create`: `seal-idle` seals nothing
+  in it and marks nothing unless its walk found no row without the magic. One
+  whose rows all carry the magic and which has no entry is reported as sealed
+  without a key. One with both kinds of row is reported as partly sealed,
+  since go-sync cannot tell a missing entry from a present one without a call
+  that mints or marks; identity refuses the missing-entry case itself, and
+  the runbook has the operator look the ClientID up in `vault.json`. The fix
+  for a missing entry is restoring `vault.json` from backup, never a new
+  key.
 - **go-sync's `sealed` mark is per account and only goes from false to
   true.** On a 204 from `/vault/sealed`, or an unwrap that returns
   `sealed: true`, go-sync records the ClientID as sealed for every token of
   that account. A later unwrap that read `false`, or a lost 204, never sets
   it back; `/vault/sealed` never clears the vault's mark, so the retry just
-  sends it again. Only the wipe removes it.
+  sends it again. Only go-sync's wipe handler removes it, as its own step
+  beside `Forget`; `Forget` on device removal leaves it, and identity's vault
+  destroy, which comes after the wipe, does not call go-sync. A person who
+  deletes their account and signs in again has the same ClientID, so the wipe
+  must clear it.
 - **The web viewer lists 200 matches to a page.** It uses the counts'
   base-table `Query` with no `Limit`, filtered to the page's kind, and follows
   `LastEvaluatedKey` until 200 matches are collected or the partition ends.
   The next page resumes after the last row listed, by its `ClientID` and
-  `ID`, not at the response's `LastEvaluatedKey`. The counts walk the
-  partition to its end too (the viewer issue removes `SyncSummary`'s 60-page
-  cap), so a page agrees with the count.
+  `ID` (both projected), not at the response's `LastEvaluatedKey`. The counts
+  walk the partition to its end too (the viewer issue removes `SyncSummary`'s
+  60-page cap), so a page agrees with the count. Every walk in one identity
+  request, counts and lists, stops at a 5-second deadline, so one partition
+  cannot hold identity, which also serves unwrap, in a single request. A list
+  cut short resumes from where it stopped; a count cut short is shown as
+  incomplete, never as a total.
 - **Brave-style tokens are refused (401) while sealing is on.** They belong to
   no NGP account, so there is no data key for their rows, and unsealed their
   contents and titles would be readable in a table leak.
