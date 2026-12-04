@@ -19,6 +19,11 @@ type Claims struct {
 	Aud string `json:"aud"`
 	Iat int64  `json:"iat"`
 	Exp int64  `json:"exp"`
+	// Dev is the device the token was minted for: the hash of its refresh
+	// token, the store's key (store.go, ADR 0006). Every token identity mints
+	// carries it (mintAccessToken); tokens from before it do not. VerifyJWT does
+	// not look at it; the vault's unwrap does (vault_http.go, ADR 0010).
+	Dev string `json:"dev,omitempty"`
 }
 
 func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }

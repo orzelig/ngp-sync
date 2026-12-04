@@ -123,7 +123,7 @@ func (a *App) handleDeviceLinkPoll(w http.ResponseWriter, r *http.Request) {
 			writeCancelled(w)
 			return
 		}
-		out, err := a.tokenResponse(p.XID, p.Refresh, accessTokenTTL)
+		out, err := a.tokenResponse(p.XID, p.Refresh, hashToken(p.Refresh), accessTokenTTL)
 		if err != nil {
 			a.mu.Unlock() // left confirmed: the next poll tries again
 			jsonError(w, http.StatusInternalServerError, "token mint failed")

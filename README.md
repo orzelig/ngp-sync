@@ -53,7 +53,7 @@ never end-to-end encrypted.
 ## Local quickstart
 
 ```sh
-cp .env.example .env            # set SYNC_JWT_SECRET and SYNC_ADMIN_SECRET (openssl rand -hex 32 each; they must differ)
+cp .env.example .env            # set SYNC_JWT_SECRET, SYNC_ADMIN_SECRET and VAULT_INTERNAL_SECRET (openssl rand -hex 32 each; all must differ), and VAULT_MASTER_KEY=1:<openssl rand -hex 32>
 docker compose up -d --build    # first build compiles go-sync + identity
 curl http://localhost:8300/healthz
 ```
@@ -61,8 +61,9 @@ curl http://localhost:8300/healthz
 go-sync's tests, with the ngp patches applied (including account deletion), run
 against their own in-memory DynamoDB and Redis:
 `docker compose --profile test run --rm gosync-test`. `make ci` does not cover
-them. Compose reads the whole file first, so `.env` must set `SYNC_JWT_SECRET`
-and `SYNC_ADMIN_SECRET` even for this run, which uses neither. If the first
+them. Compose reads the whole file first, so `.env` must set `SYNC_JWT_SECRET`,
+`SYNC_ADMIN_SECRET`, `VAULT_MASTER_KEY` and `VAULT_INTERNAL_SECRET` even for
+this run, which uses none of them. If the first
 run fails to reach DynamoDB, the in-memory DynamoDB was still starting: run it
 again.
 
@@ -91,7 +92,8 @@ refresh token + a short-lived access JWT.
 | `POST /account/revoke` | account page (session + origin + CSRF), form field `id` = the device ID (the refresh token's hash): removes that one device |
 | `GET /pair`         | static page for camera apps: "open NGP on your phone and scan this code there"; never reads or spends a code |
 | `GET /me`           | `Authorization: Bearer <jwt>` → `{handle, name, avatar}` (`name` is the handle for now) |
-| `GET /account/delete`, `POST /account/delete` | Delete my account: a confirmation page, then (session + origin + CSRF) revoke every device, have go-sync wipe the synced data via its admin endpoint on `gosync:8296`, and only then delete the account record and clear the session → `/account/deleted`. 502 if the wipe fails (the account stays, devices signed out, retry is safe); 503 without `SYNC_ADMIN_URL`/`SYNC_ADMIN_SECRET` (ADR 0008) |
+| `GET /account/delete`, `POST /account/delete` | Delete my account: a confirmation page, then (session + origin + CSRF) revoke every device, have go-sync wipe the synced data via its admin endpoint on `gosync:8296`, destroy the account's vault entry, and only then delete the account record and clear the session → `/account/deleted`. 502 if the wipe fails (the account stays, devices signed out, retry is safe); 500 if the vault entry cannot be destroyed (the same retry finishes it); 503 without `SYNC_ADMIN_URL`/`SYNC_ADMIN_SECRET` (ADR 0008) |
+| `POST :8302/vault/unwrap`, `/vault/create`, `/vault/sealed` | The key vault, on its own listener on the compose network only (never published or proxied): one data key per account in `vault.json`, wrapped by `VAULT_MASTER_KEY`, which only identity holds. go-sync asks for a key with `VAULT_INTERNAL_SECRET` and the device's access token (#30). The server holds the keys and can read synced data. Setup, backups and rotation: [`docs/runbooks/key-vault.md`](docs/runbooks/key-vault.md) (ADR 0010, ADR 0015) |
 
 `ttl_days` (optional, clamped to 90) mints a long-lived access token — the
 browser patch reads one static token from a file and has no refresh loop yet.
@@ -100,7 +102,9 @@ endpoints: device code → token file, and `--renew` via the stored refresh toke
 Identity responses also carry the X username + avatar (with a PNG avatar proxy).
 
 JWTs are HS256 with the shared `SYNC_JWT_SECRET`; claims:
-`iss` = identity base URL, `sub` = `x:<x-user-id>`, `aud` = `ngp-sync`.
+`iss` = identity base URL, `sub` = `x:<x-user-id>`, `aud` = `ngp-sync`, and
+`dev` = the device's ID (the hash of its refresh token), which the vault's
+unwrap checks; tokens from before it have none.
 go-sync verifies the same secret via `gosync/0001-ngp-jwt-auth.patch`
 (dual-mode: NGP JWTs **and** Brave-style seed tokens; `ClientID =
 sha256(subject)`; per-account derived keystore keys). With `DEV_MODE=1`,

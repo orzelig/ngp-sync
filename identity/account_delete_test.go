@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -89,7 +90,7 @@ func (e *testEnv) seedDevices() (refresh, access string) {
 	if _, err := e.app.store.IssueRefreshToken(testXID, "desktop"); err != nil {
 		e.t.Fatal(err)
 	}
-	access, err = e.app.mintAccessToken(testXID, 90*24*time.Hour)
+	access, err = e.app.mintAccessToken(testXID, "test-device", 90*24*time.Hour)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -313,7 +314,7 @@ func TestAccountDeleteKillsTokensOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherAccess, _ := e.app.mintAccessToken("7", time.Hour)
+	otherAccess, _ := e.app.mintAccessToken("7", "test-device", time.Hour)
 
 	if rec := e.getBearer("/me", access); rec.Code != 200 {
 		t.Fatalf("before: /me %d", rec.Code)
@@ -565,7 +566,7 @@ func TestAccountDeleteSignUpAgainRefusesOldSignIns(t *testing.T) {
 	if rec := get("/account", e.sessionCookie()); rec.Code != 200 {
 		t.Errorf("GET /account with the new cookie: %d", rec.Code)
 	}
-	newToken, err := e.app.mintAccessToken(testXID, time.Hour)
+	newToken, err := e.app.mintAccessToken(testXID, "test-device", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -656,7 +657,7 @@ func TestAccountDeleteNoTokenDuringWipe(t *testing.T) {
 		if _, err := e.app.store.IssueRefreshToken(testXID, "late"); !errors.Is(err, errAccountGone) {
 			t.Errorf("IssueRefreshToken during the wipe: %v", err)
 		}
-		if tok, err := e.app.mintAccessToken(testXID, time.Hour); !errors.Is(err, errAccountGone) {
+		if tok, err := e.app.mintAccessToken(testXID, "test-device", time.Hour); !errors.Is(err, errAccountGone) {
 			t.Errorf("mintAccessToken during the wipe: %q %v", tok, err)
 		}
 	}
@@ -688,5 +689,139 @@ func TestAccountDeleteNoTokenDuringWipe(t *testing.T) {
 	rec := e2.postJSON("/device/link", map[string]any{"code": e2.app.mintLinkCode(testXID), "device": "browser"})
 	if rec.Code != 200 {
 		t.Errorf("link after a failed wipe: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// ---- The vault's step (ADR 0010): the data key is destroyed after the wipe
+// and before the record.
+
+// unwrapKey is the test account's data key through /vault/unwrap, with a new
+// device's token.
+func (e *vaultEnv) unwrapKey() []byte {
+	e.t.Helper()
+	_, tok := e.device(time.Hour)
+	_, k := decodeUnwrap(e.t, e.unwrap(tok))
+	return k
+}
+
+// After a delete the entry and its wrapped key are gone from vault.json, and
+// a new sign-in of the same person gets a different key.
+func TestAccountDeleteDestroysTheDataKey(t *testing.T) {
+	e := newVaultEnv(t)
+	s := e.withSyncAdmin(http.StatusOK)
+	cid := syncClientID(testXID)
+	first := e.unwrapKey()
+	wrapped := readVaultFile(t, e.path).Keys[cid].Wrapped
+	var atWipe bool
+	s.during = func() { atWipe, _ = e.v.hasEntry(cid) }
+
+	if rec := e.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	if !atWipe {
+		t.Error("the entry was gone before go-sync wiped")
+	}
+	file := string(e.fileBytes())
+	if strings.Contains(file, cid) || strings.Contains(file, wrapped) {
+		t.Error("vault.json still holds the account's entry")
+	}
+
+	// The same person signs in with X again: a new account, a new key.
+	if err := e.app.store.UpsertUser(testXID, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if again := e.unwrapKey(); bytes.Equal(again, first) {
+		t.Error("the new account got the deleted account's key")
+	}
+}
+
+// A failed wipe leaves the entry.
+func TestAccountDeleteFailedWipeKeepsTheDataKey(t *testing.T) {
+	e := newVaultEnv(t)
+	e.withSyncAdmin(http.StatusInternalServerError)
+	first := e.unwrapKey()
+	if rec := e.deleteAccount(); rec.Code != http.StatusBadGateway {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if !bytes.Equal(e.unwrapKey(), first) {
+		t.Error("the key changed after a failed wipe")
+	}
+}
+
+// A failed destroy answers 500 and keeps the record and the session; with the
+// fault gone, the same POST completes.
+func TestAccountDeleteFailedDestroy(t *testing.T) {
+	e := newVaultEnv(t)
+	s := e.withSyncAdmin(http.StatusOK)
+	e.unwrapKey()
+	e.v.path = filepath.Join(t.TempDir(), "missing", vaultFileName)
+	rec := e.deleteAccount()
+	if rec.Code != http.StatusInternalServerError || sessionCleared(rec) {
+		t.Fatalf("failed destroy: %d, session cleared %v", rec.Code, sessionCleared(rec))
+	}
+	if _, ok := e.app.store.GetUser(testXID); !ok {
+		t.Fatal("the record is gone after a failed destroy")
+	}
+	if has, _ := e.v.hasEntry(syncClientID(testXID)); !has {
+		t.Fatal("the entry left memory after a failed destroy")
+	}
+	e.v.path = e.path
+	rec = e.deleteAccount()
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/account/deleted" {
+		t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+	}
+	if strings.Contains(string(e.fileBytes()), syncClientID(testXID)) {
+		t.Error("the entry survived the retry")
+	}
+	if n := len(s.callList()); n != 2 {
+		t.Errorf("go-sync called %d times, want 2", n)
+	}
+}
+
+// With the vault off (no master key), the delete still destroys the entry.
+func TestAccountDeleteDestroysWithTheVaultOff(t *testing.T) {
+	e := newVaultEnv(t)
+	e.withSyncAdmin(http.StatusOK)
+	e.unwrapKey()
+	off := openVault(vaultConfig{Path: e.path})
+	if off.Ready() {
+		t.Fatal("ready with no key")
+	}
+	e.app.vault = off
+	if rec := e.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	f := readVaultFile(t, e.path)
+	if _, ok := f.Keys[syncClientID(testXID)]; ok {
+		t.Error("the off vault kept the entry")
+	}
+	if f.Cutover.IsZero() {
+		t.Error("the destroy lost cutover")
+	}
+
+	// An App with no vault opened destroys in the file beside its store.
+	e2 := newVaultEnv(t)
+	e2.withSyncAdmin(http.StatusOK)
+	e2.unwrapKey()
+	e2.app.vault = nil
+	if rec := e2.deleteAccount(); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if strings.Contains(string(e2.fileBytes()), syncClientID(testXID)) {
+		t.Error("the entry survived")
+	}
+
+	// A vault.json that does not parse stops the delete before the record.
+	e3 := newVaultEnv(t)
+	e3.withSyncAdmin(http.StatusOK)
+	if err := os.WriteFile(e3.path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e3.app.vault = offVault(e3.path)
+	if rec := e3.deleteAccount(); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("delete over a broken vault.json: %d", rec.Code)
+	}
+	if _, ok := e3.app.store.GetUser(testXID); !ok {
+		t.Error("the record is gone")
 	}
 }

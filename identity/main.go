@@ -63,6 +63,7 @@ type App struct {
 	dynamo *dynamoClient
 
 	syncAdmin *syncAdminClient // go-sync's account-deletion endpoint; nil when not configured (account_delete.go)
+	vault     *Vault           // the key vault, ready or off (vault.go, ADR 0010); nil only in tests
 
 	mu        sync.Mutex
 	pending   map[string]pendingAuth // OAuth state → PKCE verifier
@@ -111,6 +112,7 @@ func main() {
 
 		pendingLinks: map[string]pendingLink{},
 	}
+	app.vault = startVaultFromEnv(app) // the key vault and its :8302 listener (vault_http.go)
 	go app.janitor()
 
 	mux := http.NewServeMux()
@@ -301,7 +303,7 @@ func (a *App) handleDeviceLink(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "storage error")
 		return
 	}
-	a.writeTokenResponseTTL(w, entry.XID, refresh, clampTTLDays(in.TTLDays))
+	a.writeTokenResponseTTL(w, entry.XID, refresh, hashToken(refresh), clampTTLDays(in.TTLDays))
 }
 
 func (a *App) handleToken(w http.ResponseWriter, r *http.Request) {
@@ -318,7 +320,7 @@ func (a *App) handleToken(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusUnauthorized, "unknown refresh token")
 		return
 	}
-	a.writeTokenResponseTTL(w, xid, "", clampTTLDays(in.TTLDays))
+	a.writeTokenResponseTTL(w, xid, "", hashToken(in.RefreshToken), clampTTLDays(in.TTLDays))
 }
 
 // clampTTLDays maps an optional ttl_days request field to a token lifetime:
@@ -342,10 +344,18 @@ func (a *App) handleVerify(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(claims)
 }
 
-// mintAccessToken mints a sync access token for xid, or errAccountGone when
-// xid has no user record or is being deleted. Its iat is read under the store
-// lock (Store.IssueTime), so it is always before a deletion's wipe began.
-func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
+// errNoDevice refuses minting an access token with no device ID.
+var errNoDevice = errors.New("no device id for the access token")
+
+// mintAccessToken mints a sync access token for xid on device dev (the hash
+// of the device's refresh token), or errAccountGone when xid has no user
+// record or is being deleted. Its iat is read under the store lock
+// (Store.IssueTime), so it is always before a deletion's wipe began. An empty
+// dev is refused: identity never mints a token without one (ADR 0010).
+func (a *App) mintAccessToken(xid, dev string, ttl time.Duration) (string, error) {
+	if dev == "" {
+		return "", errNoDevice
+	}
 	now, ok := a.store.IssueTime(xid)
 	if !ok {
 		return "", errAccountGone
@@ -356,11 +366,12 @@ func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
 		Aud: jwtAudience,
 		Iat: now.Unix(),
 		Exp: now.Add(ttl).Unix(),
+		Dev: dev,
 	})
 }
 
-func (a *App) writeTokenResponseTTL(w http.ResponseWriter, xid, refresh string, ttl time.Duration) {
-	out, err := a.tokenResponse(xid, refresh, ttl)
+func (a *App) writeTokenResponseTTL(w http.ResponseWriter, xid, refresh, dev string, ttl time.Duration) {
+	out, err := a.tokenResponse(xid, refresh, dev, ttl)
 	if errors.Is(err, errAccountGone) {
 		jsonError(w, http.StatusUnauthorized, "unknown account")
 		return
@@ -374,9 +385,9 @@ func (a *App) writeTokenResponseTTL(w http.ResponseWriter, xid, refresh string, 
 }
 
 // tokenResponse is the body /device/link and /token answer with: a fresh
-// access token, the account, and refresh when it is not "".
-func (a *App) tokenResponse(xid, refresh string, ttl time.Duration) (map[string]any, error) {
-	tok, err := a.mintAccessToken(xid, ttl)
+// access token for device dev, the account, and refresh when it is not "".
+func (a *App) tokenResponse(xid, refresh, dev string, ttl time.Duration) (map[string]any, error) {
+	tok, err := a.mintAccessToken(xid, dev, ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -400,10 +411,6 @@ func (a *App) tokenResponse(xid, refresh string, ttl time.Duration) (map[string]
 		out["refresh_token"] = refresh
 	}
 	return out, nil
-}
-
-func (a *App) writeTokenResponse(w http.ResponseWriter, xid, refresh string) {
-	a.writeTokenResponseTTL(w, xid, refresh, accessTokenTTL)
 }
 
 // handleDevSeed is a DEV_MODE-only path to mint tokens without the X OAuth
@@ -433,7 +440,7 @@ func (a *App) handleDevSeed(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "storage error")
 		return
 	}
-	a.writeTokenResponseTTL(w, in.XID, refresh, time.Duration(in.TTLDays)*24*time.Hour)
+	a.writeTokenResponseTTL(w, in.XID, refresh, hashToken(refresh), time.Duration(in.TTLDays)*24*time.Hour)
 }
 
 // handleDevEnroll (DEV_MODE only) renders the same post-login page as the X
