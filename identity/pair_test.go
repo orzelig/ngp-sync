@@ -372,7 +372,7 @@ func TestMeAvatarRule(t *testing.T) {
 	_ = e.app.store.UpsertUser("7", "noavatar")
 	_ = e.app.store.UpsertUserWithAvatar("8", "dev", testBase+"/dev/avatar.png")
 	for xid, want := range map[string]string{"7": "", "8": testBase + "/dev/avatar.png"} {
-		tok, _ := e.app.mintAccessToken(xid, time.Minute)
+		tok, _ := e.app.mintAccessToken(xid, "test-device", time.Minute)
 		var me map[string]string
 		_ = json.Unmarshal(e.getBearer("/me", tok).Body.Bytes(), &me)
 		if got, ok := me["avatar"]; !ok || got != want {
