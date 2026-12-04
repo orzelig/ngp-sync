@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -107,7 +108,9 @@ func readVaultBody(w http.ResponseWriter, r *http.Request) (vaultBody, bool) {
 	if err := dec.Decode(&b); err != nil {
 		return b, false
 	}
-	if dec.More() {
+	// Exactly one value: anything after it but whitespace, a second
+	// object or stray bytes, is not that JSON.
+	if _, err := dec.Token(); err != io.EOF {
 		return b, false
 	}
 	return b, true

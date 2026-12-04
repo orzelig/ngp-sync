@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -179,7 +180,7 @@ func TestVaultListener(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := regexp.MustCompile(`(?m)^\s*-\s*"?[0-9.:]*8302[0-9:]*"?\s*(#.*)?$`).FindString(string(compose)); m != "" {
+	for _, m := range composePublishes(string(compose), 8302) {
 		t.Errorf("docker-compose.yml publishes 8302: %q", m)
 	}
 	caddy, err := os.ReadFile("../caddy/Caddyfile")
@@ -188,6 +189,77 @@ func TestVaultListener(t *testing.T) {
 	}
 	if strings.Contains(string(caddy), "8302") {
 		t.Error("the Caddyfile names 8302")
+	}
+}
+
+// composePublishes returns every line of a `ports:` block in a compose file
+// that names port, as a number or inside a range, in any syntax: short
+// ("127.0.0.1:8302:8302"), long (published: / target:), flow ([...]) or a
+// range ("8300-8310:8300-8310"). Comments are not read.
+func composePublishes(compose string, port int) []string {
+	keyRe := regexp.MustCompile(`^(\s*)(?:-\s*)?ports\s*:(.*)$`)
+	numRe := regexp.MustCompile(`(\d+)(?:\s*-\s*(\d+))?`)
+	names := func(line string) bool {
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
+		}
+		for _, m := range numRe.FindAllStringSubmatch(line, -1) {
+			lo, _ := strconv.Atoi(m[1])
+			hi := lo
+			if m[2] != "" {
+				hi, _ = strconv.Atoi(m[2])
+			}
+			if lo <= port && port <= hi {
+				return true
+			}
+		}
+		return false
+	}
+	var hits []string
+	indent := -1 // the ports: key's indent while inside its block
+	for _, line := range strings.Split(compose, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if indent >= 0 {
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if len(line)-len(strings.TrimLeft(line, " \t")) > indent {
+				if names(line) {
+					hits = append(hits, trimmed)
+				}
+				continue
+			}
+			indent = -1
+		}
+		if m := keyRe.FindStringSubmatch(line); m != nil {
+			indent = len(m[1])
+			if names(m[2]) {
+				hits = append(hits, trimmed)
+			}
+		}
+	}
+	return hits
+}
+
+// The port guard catches every way compose can publish a port.
+func TestComposePublishes(t *testing.T) {
+	for _, c := range []struct {
+		name, compose string
+		want          bool
+	}{
+		{"short", "  x:\n    ports:\n      - \"127.0.0.1:8302:8302\"\n", true},
+		{"short, bare", "  x:\n    ports:\n      - 8302\n", true},
+		{"long published", "  x:\n    ports:\n      - target: 80\n        published: 8302\n", true},
+		{"long target", "  x:\n    ports:\n      - target: 8302\n        published: \"9000\"\n        protocol: tcp\n", true},
+		{"range", "  x:\n    ports:\n      - \"8300-8310:8300-8310\"\n", true},
+		{"flow", "  x:\n    ports: [\"8302:8302\"]\n", true},
+		{"another port", "  x:\n    ports:\n      - \"127.0.0.1:8300:8300\"\n", false},
+		{"a comment", "  x:\n    ports:\n      # 8302 is not published\n      - \"8300:8300\"\n", false},
+		{"outside ports", "  x:\n    ports:\n      - \"8300:8300\"\n    environment:\n      - VAULT_ADDR=:8302\n", false},
+	} {
+		if got := len(composePublishes(c.compose, 8302)) > 0; got != c.want {
+			t.Errorf("%s: publishes = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 
@@ -265,6 +337,15 @@ func TestVaultUnwrapRefusals(t *testing.T) {
 		}, nil, 400, "request"},
 		{"3 not JSON", func(e *vaultEnv) *httptest.ResponseRecorder {
 			return e.vpost("/vault/unwrap", testInternal, "token="+valid(e))
+		}, nil, 400, "request"},
+		{"3 a second JSON object after the body", func(e *vaultEnv) *httptest.ResponseRecorder {
+			return e.vpost("/vault/unwrap", testInternal, tokenBody(valid(e))+`{"extra":1}`)
+		}, nil, 400, "request"},
+		{"3 garbage after the body", func(e *vaultEnv) *httptest.ResponseRecorder {
+			return e.vpost("/vault/unwrap", testInternal, tokenBody(valid(e))+"x")
+		}, nil, 400, "request"},
+		{"3 a stray brace after the body", func(e *vaultEnv) *httptest.ResponseRecorder {
+			return e.vpost("/vault/unwrap", testInternal, tokenBody(valid(e))+"}")
 		}, nil, 400, "request"},
 		{"3 empty token", func(e *vaultEnv) *httptest.ResponseRecorder {
 			return e.vpost("/vault/unwrap", testInternal, tokenBody(""))
@@ -427,12 +508,15 @@ func TestVaultCreate(t *testing.T) {
 	assertRefusal(t, create(testVaultAdmin, cid[:63]), 400, "request")
 	assertRefusal(t, create(testVaultAdmin, strings.ToUpper(cid)), 400, "request")
 	assertRefusal(t, e.vpost("/vault/create", testVaultAdmin, tokenBody("x")), 400, "request")
+	assertRefusal(t, e.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)+`{"client_id":"x"}`), 400, "request")
+	assertRefusal(t, e.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)+"garbage"), 400, "request")
 	assertRefusal(t, create(testVaultAdmin, syncClientID("nobody")), 404, "account")
 	if !bytes.Equal(before, e.fileBytes()) {
 		t.Fatal("a refused create changed the file")
 	}
 
-	rec := create(testVaultAdmin, cid)
+	// Trailing whitespace after the one object is still that JSON.
+	rec := e.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)+" \n")
 	if rec.Code != http.StatusCreated || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body)
 	}
@@ -482,6 +566,8 @@ func TestVaultSealed(t *testing.T) {
 	before := e.fileBytes()
 	assertRefusal(t, e.vpost("/vault/sealed", testVaultAdmin, tokenBody(tok)), 400, "request")
 	assertRefusal(t, e.vpost("/vault/sealed", testInternal, clientIDBody(cid)), 400, "request")
+	assertRefusal(t, e.vpost("/vault/sealed", testInternal, tokenBody(tok)+`{}`), 400, "request")
+	assertRefusal(t, e.vpost("/vault/sealed", testVaultAdmin, clientIDBody(cid)+"]"), 400, "request")
 	assertRefusal(t, e.vpost("/vault/sealed", "other", tokenBody(tok)), 401, "internal")
 	assertRefusal(t, e.vpost("/vault/sealed", testInternal, tokenBody(tok)), 503, "unavailable") // no entry yet
 	assertRefusal(t, e.vpost("/vault/sealed", testVaultAdmin, clientIDBody(cid)), 404, "entry")

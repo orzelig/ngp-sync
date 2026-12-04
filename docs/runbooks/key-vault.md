@@ -31,7 +31,22 @@ data together, and is not protected.
    `vault.json` is backed up (a password manager, say). Do it again after each
    rotation.
 3. **Back up `vault.json` on a schedule, not once:** every new account adds an
-   entry. Keep its backups apart from the master key's.
+   entry. Keep its backups apart from the master key's. Copy it out of the
+   container and off the VM, for example daily:
+
+   ```sh
+   docker compose cp identity:/data/vault.json "vault-$(date -u +%F).json"
+   ```
+
+   Then move that file to the backup store, which is neither the VM nor
+   where the master key is kept, and delete it from the VM.
+   **Keep no `vault.json` backup longer than 14 days.** Each copy still holds
+   the wrapped keys of accounts deleted after it was taken. The privacy page
+   promises that backups keep deleted data at most 14 days, so delete every
+   copy once it is 14 days old.
+   The optional nightly disk snapshot (`provision/gcloud.sh`, 14 days) is
+   **not** this backup: it holds `.env`, and so the master key, together with
+   `/data/vault.json`.
 4. Redeploy identity: `docker compose up -d --build identity`.
 
 **Losing the master key, or `vault.json`, loses every account's synced data
@@ -66,6 +81,12 @@ key or a secret.
 | `the check value does not open with the master key of version <n>: wrong key` | `VAULT_MASTER_KEY` is not the key this `vault.json` was made with. Put back the key from your backup. **Do not delete `vault.json`** to "fix" it. Nothing was written. |
 | `vault.json has a missing, zero or future cutover` / `vault.json does not parse` | The file was edited or damaged. Restore it from its backup. |
 | `an entry is on version <n>, which matches neither master key` | Set `VAULT_MASTER_KEY_OLD` to the key of that version, and rotate (below). |
+| `the check value is on version <n>, which matches neither master key` | The same as the line above, for the file's check value: set `VAULT_MASTER_KEY_OLD` to the key of version `<n>`, and rotate. |
+| `VAULT_MASTER_KEY_OLD is malformed: …` | It must be `<version>:<64 hex>`, like `VAULT_MASTER_KEY`. |
+| `VAULT_MASTER_KEY_OLD must be a different key on a lower version than VAULT_MASTER_KEY` | The two are swapped, or share a version or a key. The newer key goes in `VAULT_MASTER_KEY`, with the higher version. |
+| `VAULT_MASTER_KEY_OLD equals <name>` | The old key must not be any other secret either. Put back the old master key from its backup. |
+| `an entry on version <n> does not open with VAULT_MASTER_KEY_OLD` | `VAULT_MASTER_KEY_OLD` is not the key that version was made with. Put back the right one from its backup. Nothing was written. |
+| `vault.json is unreadable: …` | The file is there but identity can't open it: check its owner and mode (0600, identity's user) and the volume. Nothing was changed. |
 | `cannot create vault.json` / `cannot save the rotated vault.json` | Check the volume: `docker compose exec identity df -h /data`. Nothing was changed. |
 
 ## Rotating the master key
@@ -102,7 +123,7 @@ Look the ClientID up: `docker compose exec identity grep -c '<ClientID>'
 restart identity. Never delete rows or make a key by hand.
 
 `vault: unwrap probe failed …` means identity could not reach DynamoDB for
-that check (or it took over 30 seconds). It answers 503 and tries again on the
+that check (or it took over 20 seconds). It answers 503 and tries again on the
 next request.
 
 ## Restoring an older vault.json
@@ -115,6 +136,14 @@ next request.
   and compare them with the accounts in `identity.json` (a ClientID is
   `hex(sha256("ngp-client-id|x:" + X id))`). Delete each entry with no account
   by editing the file with identity stopped, keeping it valid JSON, mode 0600.
+
+## Rolling identity back
+
+Until go-sync seals with these keys (#30), rolling identity back to a build
+without the vault is safe: nothing has been sealed. Leave `vault.json` where
+it is, so `cutover` and the keys survive for the next deploy. Once #30 has
+shipped, an identity without the vault stops sync for every sealed account,
+since go-sync can no longer get a key.
 
 ## Account deletion
 

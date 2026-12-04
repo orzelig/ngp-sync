@@ -426,7 +426,7 @@ func TestSyncAdminPortNotPublic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := regexp.MustCompile(`(?m)^\s*-\s*"?[0-9.:]*8296[0-9:]*"?\s*(#.*)?$`).FindString(string(compose)); m != "" {
+	for _, m := range composePublishes(string(compose), 8296) {
 		t.Errorf("docker-compose.yml publishes 8296: %q", m)
 	}
 	if !strings.Contains(string(compose), "SYNC_ADMIN_URL=http://gosync:8296") {

@@ -52,7 +52,9 @@ const (
 	// unwrapped: the longest lifetime identity ever gave one.
 	legacyTokenWindow = 90 * 24 * time.Hour
 	// vaultProbeTimeout bounds the search for sealed rows before a key is made.
-	vaultProbeTimeout = 30 * time.Second
+	// One more DynamoDB call (8 s, dynamo.go) can run past it, and the 503
+	// must still go out inside the vault server's 30 s WriteTimeout.
+	vaultProbeTimeout = 20 * time.Second
 	dataKeySize       = 32
 	gcmNonceSize      = 12
 	gcmTagSize        = 16
@@ -295,7 +297,7 @@ func (v *Vault) start(c vaultConfig) (vaultFile, masterKey, error) {
 		return f, cur, nil
 	}
 	if err != nil {
-		return none, masterKey{}, fmt.Errorf("cannot read %s: %v", vaultFileName, err)
+		return none, masterKey{}, fmt.Errorf("%s is unreadable: %v", vaultFileName, err)
 	}
 	var f vaultFile
 	if err := json.Unmarshal(b, &f); err != nil {
