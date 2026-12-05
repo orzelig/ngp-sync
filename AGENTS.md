@@ -139,7 +139,7 @@ what that pull request is subject to.
 - `identity/jwt.go` @orzelig (the tokens sync trusts)
 - `identity/dynamo.go` @orzelig (reads and deletes sync data)
 - `identity/admin*` @orzelig (admin endpoints)
-- `identity/vault*` @orzelig (the key vault and its routes)
+- `identity/vault*.go` @orzelig (the key vault and its routes)
 - `identity/Dockerfile` @orzelig
 - `Makefile` @orzelig (what ci checks)
 - `.github/` @orzelig

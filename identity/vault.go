@@ -187,6 +187,9 @@ type vaultConfig struct {
 type Vault struct {
 	path string
 	now  func() time.Time
+	// syncFile flushes a file to disk; nil is (*os.File).Sync. Tests set it
+	// to see what writeFile syncs, or to make a sync fail.
+	syncFile func(*os.File) error
 
 	// Set by openVault and never changed after.
 	ready          bool
@@ -381,20 +384,56 @@ func (v *Vault) save(f vaultFile) error {
 	return v.writeFile(b)
 }
 
+// writeFile returns only once vault.json and its folder entry are on disk:
+// the temp file is synced and closed before the rename, and the folder is
+// synced after it. A key is handed out only after a save, so a VM reset can
+// never bring back a vault.json without a key that has already sealed rows.
+// Any failed step is a failed save, and the caller rolls memory back.
 func (v *Vault) writeFile(b []byte) error {
 	tmp := v.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	fail := func(err error) error {
 		_ = os.Remove(tmp)
 		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if err := v.fsync(f); err != nil {
+		_ = f.Close()
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		return fail(err)
 	}
 	if err := os.Rename(tmp, v.path); err != nil {
-		_ = os.Remove(tmp)
+		return fail(err)
+	}
+	dir, err := os.Open(filepath.Dir(v.path))
+	if err != nil {
 		return err
 	}
-	return nil
+	err = v.fsync(dir)
+	if cerr := dir.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// fsync flushes f to disk; tests replace it through syncFile.
+func (v *Vault) fsync(f *os.File) error {
+	if v.syncFile != nil {
+		return v.syncFile(f)
+	}
+	return f.Sync()
 }
 
 // Ready reports whether the vault started with a usable master key.

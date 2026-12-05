@@ -446,6 +446,87 @@ func TestVaultFailedSaveNoKey(t *testing.T) {
 	}
 }
 
+// A save syncs the temp file, holding the new bytes, before the rename, and
+// the folder after it, all before the key is handed out.
+func TestVaultSaveSyncsFileAndFolder(t *testing.T) {
+	c := testVaultConfig(t.TempDir())
+	v := mustReady(t, c)
+	dir := filepath.Dir(c.Path)
+	var synced []string
+	v.syncFile = func(f *os.File) error {
+		st, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if st.IsDir() {
+			synced = append(synced, "dir:"+f.Name())
+		} else {
+			b, err := os.ReadFile(f.Name())
+			if err != nil {
+				return err
+			}
+			if _, err := os.Stat(c.Path); err == nil && bytes.Equal(readFile(t, c.Path), b) {
+				t.Error("the temp file was synced after vault.json already held its bytes")
+			}
+			synced = append(synced, "file:"+f.Name())
+		}
+		return f.Sync()
+	}
+	id := syncClientID(testXID)
+	k, _, err := v.getOrCreate(id, true)
+	if err != nil || k == nil {
+		t.Fatalf("getOrCreate: %v", err)
+	}
+	want := []string{"file:" + c.Path + ".tmp", "dir:" + dir}
+	if strings.Join(synced, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("synced %q, want %q", synced, want)
+	}
+	if _, ok := readVaultFile(t, c.Path).Keys[id]; !ok {
+		t.Error("the entry is not in vault.json")
+	}
+}
+
+// A failed sync, of the temp file or of the folder, is a failed save: no key
+// is handed out and memory rolls back.
+func TestVaultFailedSyncNoKey(t *testing.T) {
+	for _, which := range []string{"file", "dir"} {
+		t.Run(which, func(t *testing.T) {
+			c := testVaultConfig(t.TempDir())
+			v := mustReady(t, c)
+			before := readFile(t, c.Path)
+			v.syncFile = func(f *os.File) error {
+				st, err := f.Stat()
+				if err != nil {
+					return err
+				}
+				if st.IsDir() == (which == "dir") {
+					return errors.New("injected sync failure")
+				}
+				return f.Sync()
+			}
+			id := syncClientID(testXID)
+			if k, _, err := v.getOrCreate(id, true); err == nil || k != nil {
+				t.Fatalf("getOrCreate with a failing sync: %v", err)
+			}
+			if k, err := v.create(id); err == nil || k != nil {
+				t.Fatalf("create with a failing sync: %v", err)
+			}
+			if has, _ := v.hasEntry(id); has {
+				t.Error("the entry stayed in memory")
+			}
+			if _, err := os.Stat(c.Path + ".tmp"); !os.IsNotExist(err) {
+				t.Errorf("the temp file is left: %v", err)
+			}
+			if which == "file" && !bytes.Equal(readFile(t, c.Path), before) {
+				t.Error("vault.json changed though the temp file never reached the disk")
+			}
+			if fi, err := os.Stat(c.Path); err != nil || fi.Mode().Perm() != 0o600 {
+				t.Errorf("vault.json mode: %v %v", fi, err)
+			}
+		})
+	}
+}
+
 // The probe asks for rows whose Specifics begins with the magic, follows
 // LastEvaluatedKey past pages with no match, and fails closed.
 func TestProbeSealedRows(t *testing.T) {

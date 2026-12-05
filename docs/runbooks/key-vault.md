@@ -100,7 +100,14 @@ key or a secret.
    `vault: nothing is on version 1 any more; VAULT_MASTER_KEY_OLD can be removed`.
    The data keys themselves do not change; nothing in the sync table is read
    or touched.
-5. Remove `VAULT_MASTER_KEY_OLD` from `.env` and redeploy.
+5. **Back up `vault.json` again at once**, as in "Before the first deploy",
+   step 3. Every earlier backup, step 1's included, is still wrapped with the
+   old key; this is the first one wrapped with the new key.
+6. Remove `VAULT_MASTER_KEY_OLD` from `.env` and redeploy.
+7. **Keep the old master key's backup until every `vault.json` backup wrapped
+   with it has aged out** (14 days after step 5's backup), then delete it.
+   Until then, restoring one of those backups needs the old key, set as
+   `VAULT_MASTER_KEY_OLD` with the current key as `VAULT_MASTER_KEY`.
 
 If the old key is wrong, or an entry is on a version that matches neither key,
 the vault stays off and `vault.json` is left byte for byte as it was.
@@ -119,8 +126,10 @@ would open none of those rows) and answers 503, so that account's syncs write
 nothing.
 
 Look the ClientID up: `docker compose exec identity grep -c '<ClientID>'
-/data/vault.json`. With no entry, restore `vault.json` from its backup and
-restart identity. Never delete rows or make a key by hand.
+/data/vault.json`. With no entry, restore `vault.json` from its backup as
+"Restoring an older vault.json" says: stop identity first, since a running
+identity's next save rewrites the file from memory and silently undoes the
+restore. Never delete rows or make a key by hand.
 
 `vault: unwrap probe failed …` means identity could not reach DynamoDB for
 that check (or it took over 20 seconds). It answers 503 and tries again on the
@@ -128,14 +137,33 @@ next request.
 
 ## Restoring an older vault.json
 
+Identity keeps the vault in memory and writes the whole file on every save, so
+a file restored under a running identity is overwritten by its next save.
+Always:
+
+1. Stop identity: `docker compose stop identity`.
+2. Keep a copy of the current file:
+   `docker compose cp identity:/data/vault.json "vault-before-restore-$(date -u +%F).json"`.
+3. Copy the backup in: `docker compose cp <backup>.json identity:/data/vault.json`.
+   It must stay mode 0600 and owned by identity's user.
+4. Remove the entries below, with identity still stopped.
+5. Start identity: `docker compose start identity`, and check its log
+   ("What a healthy start logs").
+
+What a restore does:
+
 - It loses the keys of accounts made since that copy: their rows can no longer
   be opened (they show up as "sealed without a key").
 - It brings back the wrapped keys of accounts deleted since. Remove those:
-  list the ClientIDs in the file
-  (`docker compose exec identity sh -c 'grep -o "\"[0-9a-f]\{64\}\"" /data/vault.json'`)
-  and compare them with the accounts in `identity.json` (a ClientID is
-  `hex(sha256("ngp-client-id|x:" + X id))`). Delete each entry with no account
-  by editing the file with identity stopped, keeping it valid JSON, mode 0600.
+  list the entries in the file, with their `created` times, and compare them
+  with the accounts in `identity.json` (a ClientID is
+  `hex(sha256("ngp-client-id|x:" + X id))`). Delete an entry when
+  - no account in `identity.json` has its ClientID, or
+  - its `created` time is before that account's `created_at`. The person
+    deleted their account and signed up again with the same X account, so the
+    ClientID is the same but the entry is the deleted account's old key.
+
+  Edit the file with identity stopped, keeping it valid JSON, mode 0600.
 
 ## Rolling identity back
 
