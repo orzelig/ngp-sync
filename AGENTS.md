@@ -8,8 +8,10 @@ before changing it, and what Or has to look at before it merges.
 | Path | What it is |
 |---|---|
 | `identity/` | The identity service (Go, `ngp.one/identity`): sign-in with X, the account page at id.ngp.one, device linking, and the settings-reset telemetry endpoint |
-| `gosync/` | Brave's go-sync, built from its image with `0001-ngp-jwt-auth.patch` applied: the sync server |
+| `gosync/` | Brave's go-sync, built from its image with `0001-ngp-jwt-auth.patch`, `0002-ngp-account-delete.patch` and `0003-ngp-seal.patch` applied, in that order: the sync server |
 | `gosync/0002-ngp-account-delete.patch` | Account deletion, applied after `0001`: the admin endpoint on `:8296`, the 90-day deletion marker and the old-token check (ADR 0008). A go-sync change is a new numbered patch in new files; an earlier patch is not edited. Its tests: `docker compose --profile test run --rm gosync-test` |
+| `gosync/0003-ngp-seal.patch` | The sync data lock, applied after `0002`: `ngpseal` seals each row's `Specifics`, `Name` and `NonUniqueName` with the account's data key from identity's vault and opens them on read, seals older rows in place, and adds `/admin/vault/forget` and `/admin/vault/seal-idle` on `:8296` (ADR 0010, ADR 0012, `docs/runbooks/key-vault.md`). Its DynamoDB suite is `ngpseal`'s, run by the same `gosync-test` profile |
+| `identity/vault_forget.go` | After a device is removed, asks go-sync to forget the account's cached data keys (ADR 0012) |
 | `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, destroy the account's vault entry, then delete the record (ADR 0008, ADR 0010, `docs/runbooks/account-deletion.md`) |
 | `identity/vault.go` | The key vault: one data key per account in `vault.json` beside `DATA_FILE`, wrapped by `VAULT_MASTER_KEY`; readiness, rotation, create, mark sealed, destroy (ADR 0010, ADR 0015, `docs/runbooks/key-vault.md`) |
 | `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`:8302`, compose network only): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
@@ -96,6 +98,22 @@ It does not cover gosync, which needs DynamoDB and Redis:
   `mintAccessToken` refuses an empty one, so never add a path that mints
   without it. The server holds the keys and can read synced data; no text may
   say otherwise.
+- **go-sync seals every synced item and fails closed** (`gosync/0003-ngp-seal.patch`,
+  ADR 0010, ADR 0012). It never starts with `VAULT_MASTER_KEY` or
+  `VAULT_MASTER_KEY_OLD` in its environment, keeps data keys in memory only
+  (never Redis, DynamoDB, a file or a log), and compose never gives `gosync`
+  an `NGP_SEAL` (only `gosync-test` sets `NGP_SEAL=off`). A build with `0003`
+  never serves a sealed row raw, so go-sync is never rolled back to a build
+  without it once a row is sealed. An account is marked sealed only after one
+  complete walk of its partition, following `LastEvaluatedKey` to the end,
+  found no row without the magic. Removing a device calls go-sync's
+  `/admin/vault/forget` (`identity/vault_forget.go`); a failure there never
+  fails the removal. The wipe drops the account's keys first and waits for
+  its sync requests in flight (`BeginWipe`, ADR 0012) before it deletes a row,
+  and a request whose counter moved writes nothing more: a sealed row that
+  outlived a wipe would lock out the same person signing up again. go-sync's
+  production image is built off the VM and loaded there, never built on the
+  e2-micro (`docs/runbooks/key-vault.md`, "Deploying it").
 - **A session or access token counts only for the account that exists now**
   (`currentAccount`, `identity/session.go`, ADR 0008): a user record, and
   issued no earlier than its `CreatedAt`, in whole seconds. Read a session only

@@ -21,9 +21,17 @@ browser ──(bearer JWT)──► sync.ngp.one (go-sync) ──► dynamodb-lo
                            mints the JWTs
 ```
 
-By default, sync uses Chromium's keystore encryption, whose key the server
-derives itself (`KeystoreKeyForClient`) — so payloads are encrypted in transit
-and at rest, but the server **can** read them (it holds the key). NGP Browser
+Chromium encrypts passwords and a few similar types with its keystore key,
+which the server derives itself (`KeystoreKeyForClient`). Everything else
+arrives readable. go-sync then encrypts each item's contents and titles before
+it stores them, with a per-account data key from identity's vault (ADR 0010),
+and seals older rows as their accounts sync. In a copy of the sync table or of
+Redis on its own, the rows sealed so far show only ciphertext for contents and
+titles. What stays readable: rows not sealed yet (and accounts `seal-idle`
+leaves), each row's keys and ClientID, the client-tag hashes (an unsalted
+SHA-1 of inputs that can often be guessed), and a row's other attributes, such
+as its times, type and parent (`docs/runbooks/key-vault.md` lists them).
+The server holds the keys and can read synced data. NGP Browser
 removes Chromium's sync setup page, so no sync passphrase can be set and sync is
 never end-to-end encrypted.
 
@@ -31,7 +39,7 @@ never end-to-end encrypted.
 
 | Service    | What                                                        | Port |
 |------------|-------------------------------------------------------------|------|
-| `gosync`   | [brave/go-sync](https://github.com/brave/go-sync), built from source at the ref pinned in `.env`, with the NGP JWT-auth patch applied | 8295 |
+| `gosync`   | [brave/go-sync](https://github.com/brave/go-sync), built from source at the ref pinned in `.env`, with the NGP patches applied (JWT auth, account deletion, and the seal: `VAULT_URL=http://identity:8302` and `VAULT_INTERNAL_SECRET` are required, or it does not start) | 8295 |
 | `dynamo`   | dynamodb-local (JVM capped at 256 MB), data on a volume     | 8000 |
 | `dynamo-init` | one-shot table creation from `gosync/table.json`         | —    |
 | `redis`    | redis 6.2, 64 MB cap, persistence on                        | 6379 |
@@ -42,7 +50,7 @@ never end-to-end encrypted.
 
 | Path             | What                                                                 |
 |------------------|----------------------------------------------------------------------|
-| `gosync/`        | `Dockerfile` + `0001-ngp-jwt-auth.patch` and `0002-ngp-account-delete.patch` (applied in order at image build) + `table.json` |
+| `gosync/`        | `Dockerfile` + `0001-ngp-jwt-auth.patch`, `0002-ngp-account-delete.patch` and `0003-ngp-seal.patch` (go-sync seals each item with the account's data key, held in memory only; ADR 0012) (applied in order at image build) + `table.json` |
 | `identity/`      | the "Log in with X" identity service (Go, stdlib only)               |
 | `site/`          | the `ngp.one` static site — `index.html` (download + source + account links), `terms.html`, `privacy.html`, favicons, `robots.txt`, and `update/macos-arm64.json` (the signed update manifest) |
 | `caddy/`         | `Caddyfile` — reverse-proxies the two services and serves `site/`; sends `noindex` headers + a disallow-all `robots.txt` on all three hosts |
@@ -106,8 +114,9 @@ JWTs are HS256 with the shared `SYNC_JWT_SECRET`; claims:
 `dev` = the device's ID (the hash of its refresh token), which the vault's
 unwrap checks; tokens from before it have none.
 go-sync verifies the same secret via `gosync/0001-ngp-jwt-auth.patch`
-(dual-mode: NGP JWTs **and** Brave-style seed tokens; `ClientID =
-sha256(subject)`; per-account derived keystore keys). With `DEV_MODE=1`,
+(`ClientID = sha256(subject)`; per-account derived keystore keys). With the
+seal (`gosync/0003-ngp-seal.patch`) only NGP JWTs sync: Brave-style seed
+tokens get 401, since they belong to no account with a key. With `DEV_MODE=1`,
 `POST /dev/seed` mints tokens without X for local testing.
 
 > **Rotating `SYNC_JWT_SECRET` wipes sync, by design:** go-sync's per-account
