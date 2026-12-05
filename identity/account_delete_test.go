@@ -99,7 +99,7 @@ func (e *testEnv) seedDevices() (refresh, access string) {
 
 func sessionCleared(rec *httptest.ResponseRecorder) bool {
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == sessionCookieName && c.MaxAge < 0 {
+		if (c.Name == webSessionCookiePlain || c.Name == webSessionCookieHost) && c.MaxAge < 0 {
 			return true
 		}
 	}
@@ -639,6 +639,41 @@ func TestAccountDeleteSaveFailureKeepsTheAccount(t *testing.T) {
 	}
 }
 
+// Deleting the account deletes every web sign-in of it, in the one save, and
+// a failed save keeps them all (ADR 0014).
+func TestAccountDeleteRemovesWebSignIns(t *testing.T) {
+	e := newTestApp(t)
+	e.withSyncAdmin(http.StatusOK)
+	c, _ := e.signInAs(testXID, time.Now(), time.Now())
+	e.signInAs(testXID, time.Now().Add(-time.Hour), time.Now())
+	_, otherKey := e.signInAs("other", time.Now(), time.Now())
+	path := e.app.store.path
+
+	e.app.store.path = filepath.Join(t.TempDir(), "missing", "identity.json")
+	if err := e.app.store.DeleteAccount(testXID); err == nil {
+		t.Fatal("DeleteAccount saved to a missing directory")
+	}
+	if n := len(e.app.store.ListWebSignIns(testXID)); n != 2 {
+		t.Errorf("%d web sign-ins after a failed save, want 2", n)
+	}
+
+	e.app.store.path = path
+	if rec := e.postAs("/account/delete", c, nil); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	for key, rec := range e.fileSignIns() {
+		if rec["x_id"] == testXID {
+			t.Errorf("web sign-in %s of the deleted account is still in the file", key)
+		}
+	}
+	if _, ok := e.fileSignIns()[otherKey]; !ok {
+		t.Error("another account's web sign-in was deleted")
+	}
+	if rec := e.get("/account", c); !redirectsToLogin(rec) {
+		t.Errorf("the deleted account's cookie: %d", rec.Code)
+	}
+}
+
 // A browser link code redeemed while go-sync is wiping gets no token: no
 // refresh token is stored and no access token minted, so none can carry an
 // iat after go-sync's deletion marker. After a failed wipe, tokens are issued
@@ -775,6 +810,41 @@ func TestAccountDeleteFailedDestroy(t *testing.T) {
 	}
 	if n := len(s.callList()); n != 2 {
 		t.Errorf("go-sync called %d times, want 2", n)
+	}
+}
+
+// Where the vault's step meets web sign-ins (ADR 0014): a failed destroy keeps
+// the account's web sign-ins with its record, so the same browser can retry;
+// the retry then removes the entry and the web sign-ins together.
+func TestAccountDeleteFailedDestroyKeepsWebSignIns(t *testing.T) {
+	e := newVaultEnv(t)
+	e.withSyncAdmin(http.StatusOK)
+	c, key := e.signInAs(testXID, time.Now(), time.Now())
+	e.unwrapKey()
+
+	e.v.path = filepath.Join(t.TempDir(), "missing", vaultFileName)
+	if rec := e.postAs("/account/delete", c, nil); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("failed destroy: %d %s", rec.Code, rec.Body)
+	}
+	if _, ok := e.fileSignIns()[key]; !ok {
+		t.Fatal("the web sign-in left the file after a failed destroy")
+	}
+	if rec := e.get("/account", c); rec.Code != http.StatusOK {
+		t.Fatalf("the web sign-in no longer works after a failed destroy: %d", rec.Code)
+	}
+
+	e.v.path = e.path
+	if rec := e.postAs("/account/delete", c, nil); rec.Code != http.StatusSeeOther {
+		t.Fatalf("retry: %d %s", rec.Code, rec.Body)
+	}
+	if _, ok := e.fileSignIns()[key]; ok {
+		t.Error("the web sign-in survived the retry")
+	}
+	if strings.Contains(string(e.fileBytes()), syncClientID(testXID)) {
+		t.Error("the entry survived the retry")
+	}
+	if rec := e.get("/account", c); !redirectsToLogin(rec) {
+		t.Errorf("the deleted account's cookie: %d", rec.Code)
 	}
 }
 

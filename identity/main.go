@@ -137,6 +137,7 @@ func main() {
 	app.registerPairRoutes(mux)          // add a phone: POST /account/phone, GET /pair, GET /me (pair.go)
 	app.registerDeviceLinkRoutes(mux)    // the phone's poll, Confirm and Cancel (devicelink.go)
 	app.registerAccountDeleteRoutes(mux) // Delete my account (account_delete.go, ADR 0008)
+	app.registerWebSignInRoutes(mux)     // remove a web sign-in, Sign out everywhere (websignin.go, ADR 0014)
 
 	// Anonymous, hardened telemetry sink (see telemetry.go). Currently the
 	// opt-in settings-reset report the NGP browser POSTs. Decoupled from the
@@ -158,8 +159,8 @@ func main() {
 	log.Printf("identity service listening on %s (public base %s)", cfg.ListenAddr, cfg.BaseURL)
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second, // slowloris guard
+		Handler:           app.withSession(mux), // renews the sign-in cookie (session.go, ADR 0014)
+		ReadHeaderTimeout: 10 * time.Second,     // slowloris guard
 		ReadTimeout:       20 * time.Second,
 		WriteTimeout:      30 * time.Second, // generous: the OAuth callback does upstream calls
 		IdleTimeout:       120 * time.Second,
@@ -240,7 +241,12 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
-	a.setSession(w, xid) // web session for the account page (id.ngp.one/account)
+	// A web sign-in for the account page (id.ngp.one/account, ADR 0014).
+	if err := a.setSession(w, r, xid); err != nil {
+		log.Printf("web sign-in: %v", err)
+		http.Error(w, "storage error", http.StatusInternalServerError)
+		return
+	}
 	if p.Next != "" {
 		// Came from the website (e.g. the "My account" link) — go to the page
 		// instead of the browser device-link screen.
@@ -455,7 +461,10 @@ func (a *App) handleDevEnroll(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "storage error")
 		return
 	}
-	a.setSession(w, xid)
+	if err := a.setSession(w, r, xid); err != nil {
+		jsonError(w, http.StatusInternalServerError, "storage error")
+		return
+	}
 	deviceCode := a.mintLinkCode(xid)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = linkPageTmpl.Execute(w, map[string]string{
@@ -477,6 +486,10 @@ func (a *App) janitor() {
 		a.dropExpiredLocked(now)      // link codes and failure counters (pair.go)
 		a.reapPendingLinksLocked(now) // pending phone requests (devicelink.go)
 		a.mu.Unlock()
+		// Web sign-ins unused for 400 days (ADR 0014); saves only when it drops one.
+		if _, err := a.store.DropIdleWebSignIns(now); err != nil {
+			log.Printf("drop idle web sign-ins: %v", err)
+		}
 	}
 }
 
@@ -552,13 +565,15 @@ type accountView struct {
 	SyncOK    bool
 	SyncTotal int
 	Devices   []deviceView
-	Pending   []pendingView // phones awaiting Confirm (devicelink.go)
+	Pending   []pendingView   // phones awaiting Confirm (devicelink.go)
+	SignIns   []webSignInView // web sign-ins (websignin.go, ADR 0014)
 	CSRF      string
 }
 
 func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
-	xid := a.sessionXID(r)
-	if xid == "" {
+	current, rec, signedIn := a.currentWebSignIn(r) // sessionXID's checks, and which sign-in is this browser
+	xid := rec.XID
+	if !signedIn {
 		a.clearStaleSession(w, r)
 		http.Redirect(w, r, "/login?next=/account", http.StatusFound)
 		return
@@ -605,6 +620,9 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// The page holds the sign-in list and the account's CSRF token: no
+	// browser or cache keeps it past log out.
+	w.Header().Set("Cache-Control", "no-store")
 	_ = accountTmpl.Execute(w, accountView{
 		Username:  u.Username,
 		AvatarURL: avatar,
@@ -614,6 +632,7 @@ func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 		SyncTotal: total,
 		Devices:   devs,
 		Pending:   a.pendingLinksFor(xid, time.Now()),
+		SignIns:   a.webSignInViews(xid, current),
 		CSRF:      a.csrfToken(xid),
 	})
 }
@@ -646,6 +665,9 @@ func (a *App) handleRevokeAll(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }
 
+// handleLogout deletes this browser's web sign-in and clears its cookie (ADR
+// 0014). The cookie is cleared even when the save fails; the answer is then
+// 500.
 func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	xid, ok := a.postAuth(w, r)
 	if !ok {
@@ -653,7 +675,14 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	a.dropLinkCodes(xid)
 	a.cancelPendingLinks(xid)
+	current, _, _ := a.currentWebSignIn(r)
+	_, err := a.store.RemoveWebSignIn(xid, current)
 	a.clearSession(w)
+	if err != nil {
+		log.Printf("logout: %v", err)
+		http.Error(w, "storage error", http.StatusInternalServerError)
+		return
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -766,6 +795,26 @@ var accountTmpl = template.Must(template.New("account").Parse(`<!doctype html>
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <button type="submit">Add a phone</button>
   </form>
+
+  <h2>Web sign-ins ({{len .SignIns}})</h2>
+  {{range .SignIns}}
+  <div class="card row">
+    <div class="grow">
+      <div class="name">{{.Label}}{{if .Current}} &middot; This browser{{end}}</div>
+      <div class="meta">Signed in {{.SignedIn}} &middot; last used {{.LastUsed}}</div>
+    </div>
+    <form class="inline" method="post" action="/account/signin/remove">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="id" value="{{.ID}}">
+      <button class="link" type="submit">Remove</button>
+    </form>
+  </div>
+  {{end}}
+  <form class="actions" method="post" action="/account/signin/remove-all">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit">Sign out everywhere</button>
+  </form>
+  <p class="note sub">Signs out every browser in this list, this one too. Linked devices stay linked.</p>
 
   <div class="actions">
     {{if .Devices}}

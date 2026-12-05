@@ -547,6 +547,18 @@ test('privacy.html: Delete my account in Your choices', () => {
   assert.ok(!mainText(src).includes('You can ask us to delete your account and synced data at any time.'));
 });
 
+// The phone's own Delete everything row (ngp-sync#26): the whole bullet, word
+// for word, so the sentence cannot land elsewhere and the rest cannot drift.
+test('privacy.html: the On the phone bullet, word for word', () => {
+  const items = [...read('privacy.html').matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  const phone = items.filter((t) => t.startsWith('On the phone.'));
+  assert.equal(phone.length, 1, 'one On the phone bullet');
+  assert.equal(
+    phone[0],
+    'On the phone. NGP keeps what it needs on the phone, such as recent notifications and conversations, your memories, and photos you kept (for 14 days). It stays out of Android’s cloud backup. Uninstalling NGP Phone, or clearing its storage in Android’s Settings, deletes everything it keeps. Settings > Delete everything NGP keeps does the same.',
+  );
+});
+
 test('site pages: no email address', () => {
   for (const { name, src } of pages()) {
     // CSS at-rules (@media) are not addresses; everything outside <style> is checked.
@@ -556,4 +568,49 @@ test('site pages: no email address', () => {
   for (const name of ['privacy.html', 'terms.html']) {
     assert.match(read(name), /<a href="https:\/\/github\.com\/orzelig\/ngp-releases\/issues">github\.com\/orzelig\/ngp-releases<\/a>/);
   }
+});
+
+// Web sign-ins (ngp-sync#25, ADR 0014): the approved wording, word for word,
+// and the cookie sentence unchanged.
+const WEB_SIGN_INS =
+  'Web sign-ins. For each browser where you sign in to NGP on the web, we keep when you signed in, the day you last used it, and a short browser label (for example “Chrome on macOS”). It doesn’t include your IP address. A sign-in is kept until you log out, remove it on your account page, delete your account, or don’t use it for 400 days.';
+const COOKIE_SENTENCE =
+  'NGP’s websites use one sign-in cookie to keep you signed in, and logging out removes it. They set no other cookies and run no analytics.';
+
+test('privacy.html: Web sign-ins is the bullet after Devices, word for word', () => {
+  const collect = sections(read('privacy.html')).find((s) => s.heading === 'What we collect');
+  assert.ok(collect, 'the page has What we collect');
+  const src = read('privacy.html');
+  const body = src.match(/<h2>What we collect<\/h2>\s*<ul>([\s\S]*?)<\/ul>/)[1];
+  const items = [...body.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  const devices = items.findIndex((i) => i.startsWith('Devices.'));
+  assert.ok(devices >= 0, 'there is a Devices bullet');
+  assert.equal(items[devices + 1], WEB_SIGN_INS);
+});
+
+test('privacy.html: Your choices names web sign-ins and Sign out everywhere; the cookie sentence is unchanged', () => {
+  const src = read('privacy.html');
+  const items = [...src.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  assert.ok(items.includes(
+    'Your account page shows what’s synced and lets you remove devices and web sign-ins, sign out everywhere, and log out.',
+  ));
+  assert.ok(!items.includes('Your account page shows what’s synced and lets you remove devices and log out.'));
+  assert.ok(items.includes(COOKIE_SENTENCE), 'the cookie sentence is word for word');
+});
+
+// One cookie, no analytics: no page sets a cookie or loads anything from
+// another host, and Caddy sets none.
+test('site pages: no cookies, no outside scripts, frames, images or links', () => {
+  for (const { name, src } of pages()) {
+    assert.doesNotMatch(src, /document\.cookie/i, `${name} touches document.cookie`);
+    assert.doesNotMatch(src, /<script\b[^>]*\bsrc\s*=/i, `${name} loads a script`);
+    assert.doesNotMatch(src, /<iframe\b/i, `${name} has an iframe`);
+    for (const m of src.matchAll(/<(img|link)\b[^>]*>/gi)) {
+      const url = m[0].match(/\b(?:src|href)\s*=\s*"([^"]*)"/i);
+      if (!url) continue;
+      assert.ok(!/^(?:[a-z][a-z0-9+.-]*:)?\/\//i.test(url[1]), `${name}: ${m[0]} is on another host`);
+    }
+  }
+  const caddy = fs.readFileSync(path.join(SITE, '..', 'caddy', 'Caddyfile'), 'utf8');
+  assert.doesNotMatch(caddy, /cookie/i, 'the Caddyfile names a cookie');
 });

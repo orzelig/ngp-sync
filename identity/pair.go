@@ -26,7 +26,8 @@ import (
 
 const (
 	// phoneLoginWindow: Add a phone mints a code only this soon after an X
-	// login. The 30-day session cookie alone cannot mint a device credential.
+	// login. A web sign-in, which lasts until it is removed, cannot mint a
+	// device credential by itself (ADR 0014).
 	phoneLoginWindow = 15 * time.Minute
 	// linkFailLimit failed POST /device/link redemptions per client per
 	// linkFailWindow, so the 32-bit code cannot be guessed.
@@ -166,15 +167,16 @@ func linkClientIP(r *http.Request) string {
 	return ip.String()
 }
 
-// sessionLoginAt is when the session's X login happened: the session cookie's
-// issue time (sessionCookieClaims). Zero when there is no valid session of the
-// account that exists now.
+// sessionLoginAt is when the session's X login happened: the web sign-in
+// record's LoginAt, which the cookie's signed login time must equal (ADR
+// 0014). Renewing the cookie never moves it. Zero when there is no valid
+// session of the account that exists now.
 func (a *App) sessionLoginAt(r *http.Request) time.Time {
-	xid, issuedAt, ok := a.sessionCookieClaims(r)
-	if !ok || !a.currentAccount(xid, issuedAt) {
+	_, rec, ok := a.currentWebSignIn(r)
+	if !ok {
 		return time.Time{}
 	}
-	return time.Unix(issuedAt, 0)
+	return rec.LoginAt
 }
 
 // recentLogin reports whether the session's X login is within phoneLoginWindow.
