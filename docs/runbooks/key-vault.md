@@ -131,7 +131,9 @@ Look the ClientID up: `docker compose exec identity grep -c '<ClientID>'
 /data/vault.json`. With no entry, restore `vault.json` from its backup as
 "Restoring an older vault.json" says: stop identity first, since a running
 identity's next save rewrites the file from memory and silently undoes the
-restore. Never delete rows or make a key by hand.
+restore. Never delete rows or make a key by hand. When no `vault.json` backup
+has the entry (its key was made after the newest one), see "Recovering an
+account", (c), below.
 
 `vault: unwrap probe failed …` means identity could not reach DynamoDB for
 that check (or it took over 20 seconds). It answers 503 and tries again on the
@@ -179,7 +181,10 @@ open the sealed rows.
 ## Account deletion
 
 Delete my account destroys the account's entry after go-sync's wipe and before
-the account record (`docs/runbooks/account-deletion.md`). Destroying needs no
+the account record (`docs/runbooks/account-deletion.md`). go-sync's wipe first
+drops the account's keys and waits, at most 10 seconds, for that account's
+sync requests in flight, so no sealed row lands after the wipe and outlives
+the entry (ADR 0012). Destroying needs no
 master key, so it works with the vault off. If it fails, the person sees a
 plain "storage error" (500); identity logs `account deletion: destroy vault
 entry: …`; the account stays, and the same retry finishes it.
@@ -221,50 +226,137 @@ go-sync seals every synced item before it writes it (`gosync/0003-ngp-seal.patch
 a row's `Specifics` starts with the 5-byte magic `00 4E 47 53 01`, and the row
 has no `Name` or `NonUniqueName`. go-sync asks this vault for the account's
 key on a sync request, keeps it in memory for at most 15 minutes, and never
-writes it anywhere. The server holds the keys and can read synced data. A copy
-of the sync table or of Redis on its own shows only ciphertext for contents
-and titles.
+writes it anywhere. The server holds the keys and can read synced data.
+
+In a copy of the sync table or of Redis on its own, the rows sealed so far
+show only ciphertext for their contents and titles. What such a copy still
+shows readable:
+
+- rows not sealed yet: an account's older rows until its next sync seals
+  them, and the partitions `seal-idle` leaves (`skipped`, `unsealed`,
+  `partly_sealed`, `orphans`);
+- each row's `ClientID` and `ID`, and every attribute but `Specifics`,
+  `Name` and `NonUniqueName`: versions, times, the data type, the parent, the
+  position, the deleted and folder flags, the originator IDs and the
+  server-defined tags;
+- the client-tag hashes, in rows and in the `Client#` tag items: an unsalted
+  SHA-1 of inputs that can often be guessed;
+- the tag, count and marker items, and Redis's counts and times.
 
 ### Deploying it
 
+`$NAME` is the VM's name, as in `provision/gcloud.sh`. Commands marked "on the
+VM" run in `~/ngp-sync` there (`gcloud compute ssh "$NAME"`). Copy the checkout
+to the VM as usual (`gcloud compute scp --recurse . "$NAME:~/ngp-sync"`), but
+**never build go-sync on the VM**: a Go build starves the 1 GB e2-micro (502s
+and timeouts), and a build that fails leaves sync down. Do not run
+`vm-setup.sh` or `docker compose up --build` for this deploy.
+
+0. **Before the deploy, time identity's probe on the largest partitions.**
+   Read-only, at a quiet time, on the VM. The first sync of each account after
+   the deploy makes identity search the account's whole partition for a sealed
+   row before it makes a key, within 20 seconds (`vaultProbeTimeout`, 8 seconds
+   per DynamoDB call). Find the ten largest partitions, then time the
+   probe-shaped query on each:
+
+   ```sh
+   docker compose run --rm --entrypoint aws dynamo-init dynamodb scan \
+     --endpoint-url http://dynamo:8000 --table-name client-entity-dev \
+     --projection-expression ClientID --query 'Items[].ClientID.S' --output text \
+     | tr '\t' '\n' | sort | uniq -c | sort -rn | head
+   docker compose run --rm --entrypoint sh dynamo-init -c 'time aws dynamodb query \
+     --endpoint-url http://dynamo:8000 --table-name client-entity-dev --select COUNT \
+     --key-condition-expression "ClientID = :c" --filter-expression "begins_with(Specifics, :m)" \
+     --expression-attribute-values "{\":c\":{\"S\":\"<ClientID>\"},\":m\":{\"B\":\"AE5HUwE=\"}}"'
+   ```
+
+   **The rule:** if the slowest takes 10 seconds or more (`real` in `time`'s
+   output), do not deploy. That account's first unwrap would run out of time
+   on every retry, since the probe starts again from the beginning each time,
+   and its sync would answer 503 for good. The deploy then waits for a probe
+   that resumes across retries (a change to `identity/vault.go`, its own
+   issue).
 1. **Identity first**, with the vault ready: its log says `vault ready: …`
    ("What a healthy start logs"). `VAULT_INTERNAL_SECRET` is already in
    `.env`; go-sync reads the same value.
-2. **Back up the sync table** before go-sync changes it. Build the new image
-   first, so sync is down only for the copy and not for a Go build on the VM.
-   Then stop go-sync so nothing writes while you copy, and copy the DynamoDB
-   data out of its container, in `~/ngp-sync` on the VM:
+2. **Build go-sync's image on your Mac, and load it on the VM.**
+   `gosync/Dockerfile` cross-compiles: its build stage runs on your Mac's
+   platform and builds for the target's (`BUILDPLATFORM`, `TARGETARCH`). Build
+   from a checkout at the commit you are deploying, so the image carries the
+   same patches as the VM's checkout. `GO_SYNC_REF` defaults to the pinned ref;
+   pass `--build-arg GO_SYNC_REF=…` only if the VM's `.env` names another.
 
    ```sh
-   docker compose build gosync
+   docker buildx build --platform linux/amd64 -t ngp-sync-gosync:0003 --load gosync
+   docker save ngp-sync-gosync:0003 | gzip > gosync-0003.tar.gz
+   gcloud compute scp gosync-0003.tar.gz "$NAME:~/"
+   ```
+
+   On the VM, keep the running image as the rollback image, then load the new
+   one under the name compose uses (`docker compose images gosync` shows it):
+
+   ```sh
+   docker tag ngp-sync-gosync:latest ngp-sync-gosync:pre-0003
+   gunzip -c ~/gosync-0003.tar.gz | docker load
+   docker tag ngp-sync-gosync:0003 ngp-sync-gosync:latest
+   rm ~/gosync-0003.tar.gz
+   ```
+
+   Nothing has stopped yet: the running container keeps its own image.
+3. **Back up the sync table** before go-sync changes it. On the VM, stop
+   go-sync so nothing writes while you copy, and copy the DynamoDB data out of
+   its container:
+
+   ```sh
    docker compose stop gosync
    docker compose cp dynamo:/data dynamo-before-seal
    ```
 
-   **That backup holds readable rows.** Move it off the VM straight away, from
-   your own computer (`$NAME` is the VM's name, as in `provision/gcloud.sh`),
-   and delete the copy left on the VM:
+   **That backup holds readable rows.** Move it off the VM straight away,
+   encrypted. From your own computer, with `age` (`brew install age`; it asks
+   for a password, which you keep apart from the file):
 
    ```sh
-   gcloud compute scp --recurse "$NAME:~/ngp-sync/dynamo-before-seal" "./dynamo-before-seal-$(date -u +%F)"
+   gcloud compute ssh "$NAME" -- 'tar -C ~/ngp-sync -czf - dynamo-before-seal' \
+     | age -p -o "dynamo-before-seal-$(date -u +%F).tar.gz.age"
+   age -d "dynamo-before-seal-$(date -u +%F).tar.gz.age" | tar -tzf - | tail -1
+   ```
+
+   The second command must list the archive to its end with no error. Only
+   then delete the copy on the VM:
+
+   ```sh
    gcloud compute ssh "$NAME" -- 'rm -rf ~/ngp-sync/dynamo-before-seal'
    ```
 
-   Delete your own copy once sealing is confirmed (step 5), in any case within
-   14 days.
-3. **Then go-sync:** `docker compose up -d gosync`, which starts the image
-   built in step 2 (`--build` would build it again). Its log says
-   `ngp seal: sealing is on`. It does not start, and logs why, when
-   `VAULT_URL` or `VAULT_INTERNAL_SECRET` is missing, when the secret is
+   **Set the date to delete your copy now:** put it in your calendar for 14
+   days from today (`date -v+14d +%F` on a Mac). Delete it sooner, once
+   sealing is confirmed (step 6).
+4. **Then go-sync**, on the VM, from the loaded image and touching no other
+   service:
+
+   ```sh
+   docker compose up -d --no-build --no-deps --force-recreate gosync
+   ```
+
+   Its log says `ngp seal: sealing is on`. It does not start, and logs why,
+   when `VAULT_URL` or `VAULT_INTERNAL_SECRET` is missing, when the secret is
    shorter than 32 characters or equals `SYNC_JWT_SECRET` or
    `SYNC_ADMIN_SECRET`, or when `VAULT_MASTER_KEY` is in its environment.
-   Until identity answers, every sync answers 503.
-4. From then on every new write is sealed. An account's older rows are sealed
+   Until identity answers, every sync answers 503. If it does not start and no
+   row is sealed yet, `docker tag ngp-sync-gosync:pre-0003
+   ngp-sync-gosync:latest` and the same `up` command put the old go-sync back.
+5. From then on every new write is sealed. An account's older rows are sealed
    in place after its next sync request, with no version change, so no device
    downloads anything again. Then the account is marked `sealed` in
    `vault.json`, and from then on a row without the magic fails its sync.
-5. **Confirm**: count unsealed rows (below) and watch the number go down. Run
-   `seal-idle` (below). Then delete the backup from step 2.
+6. **Confirm**: count rows (below). **Once the sealed count is above zero,
+   retire the rollback image at once**, on the VM:
+   `docker image rm ngp-sync-gosync:pre-0003`, and delete any other copy of a
+   go-sync image built without `0003`. From then on that build would send
+   sealed bytes to devices and write readable rows into marked accounts ("No
+   rollback" below). Watch the unsealed count go down, run `seal-idle`
+   (below), then delete your copy of the backup from step 3.
 
 ### Counting rows
 
@@ -318,13 +410,17 @@ starting new accounts 10 minutes after it began.
 ### No rollback
 
 Once any row is sealed, go-sync must not go back to a build without `0003`:
-that build would send sealed bytes to devices as broken items. Check the
-sealed count first. `NGP_SEAL=off` does not help either: this build refuses
-sealed rows with sealing off, and compose never sets it for `gosync`.
+that build would send sealed bytes to devices as broken items, and write
+readable rows into accounts marked sealed, whose sync then answers 500. This
+is why deploy step 6 retires the `pre-0003` image as soon as the sealed count
+is above zero. Check the sealed count before any go-sync rollback.
+`NGP_SEAL=off` does not help either: this build refuses sealed rows with
+sealing off, and compose never sets it for `gosync`.
 
 Restoring the sync table from a backup taken before sealing puts rows without
-the magic into marked accounts, and their sync then answers 500. That is one
-more reason to delete that backup once sealing is confirmed.
+the magic into marked accounts, and their sync then answers 500 (recovery (a)
+below). That is one more reason to delete that backup once sealing is
+confirmed.
 
 ### When every device gets 503
 
@@ -337,12 +433,144 @@ go-sync's log says which:
   disagree`: they were started with different `.env` values. Restart both
   from the same `.env`.
 
+`the device went away during unwrap` is not a fault: the device closed its
+request while identity was still answering. One account's requests also get
+503, for up to 10 seconds plus the wipe itself, while its account deletion
+runs.
+
 ### When one account gets 500
 
 go-sync logs `ngp seal: a sealed row does not open` or `ngp seal: the magic is
 missing in a sealed account`, with the ClientID and the item ID. The table
 was written by something other than go-sync, or restored from an older copy.
-Nothing of that request reaches the device, and it writes nothing.
+Nothing of that request reaches the device, and it writes nothing. One such
+row fails every GetUpdates of the account, so a new device cannot join it.
+Recover with (a) or (b) below.
+
+### Recovering an account
+
+Each recovery is done on the VM, with the ClientID from go-sync's log
+(`docker compose logs gosync | grep '<ClientID>'`). Rehearse each one in a
+local stack (below) before you need it. `ddb` is a shell function for the
+table's command (it works in bash and zsh):
+
+```sh
+ddb() { docker compose run --rm --entrypoint aws dynamo-init --endpoint-url http://dynamo:8000 dynamodb "$@"; }
+```
+
+**(a) Rows without the magic in a marked account** (`the magic is missing in
+a sealed account`), for example after rows were restored from the pre-seal
+backup. The fix is to unmark the account, so that its next sync seals those
+rows in place and marks it again:
+
+1. Stop both, so neither keeps the mark in memory:
+   `docker compose stop gosync identity`.
+2. Remove `sealed` from the account's entry, keeping a copy of the file
+   first:
+
+   ```sh
+   docker compose cp identity:/data/vault.json vault-before-unmark.json
+   docker run --rm -i ghcr.io/jqlang/jq:1.7.1 'del(.keys["<ClientID>"].sealed)' \
+     < vault-before-unmark.json > vault-unmarked.json
+   chmod 600 vault-unmarked.json
+   docker compose cp vault-unmarked.json identity:/data/vault.json
+   ```
+
+   With several accounts, repeat the `del(…)` for each ClientID, in one jq
+   expression joined by `|`.
+3. Start both: `docker compose start identity`, wait for `vault ready`, then
+   `docker compose start gosync`.
+4. The account's next sync is served, and its pass seals the rows and marks
+   it again. Count its unsealed rows until `Count` is 0:
+
+   ```sh
+   ddb query --table-name client-entity-dev --select COUNT \
+     --key-condition-expression 'ClientID = :c' \
+     --filter-expression 'attribute_exists(DataType) AND NOT begins_with(Specifics, :m)' \
+     --expression-attribute-values '{":c":{"S":"<ClientID>"},":m":{"B":"AE5HUwE="}}'
+   ```
+5. Delete `vault-before-unmark.json` and `vault-unmarked.json` from the VM.
+
+**(b) A sealed row that does not open** (`a sealed row does not open`).
+First rule out a wrong vault entry: if `vault.json` was restored, or the
+account was deleted and made again, compare the entry's `created` with the
+account's `created_at` in `identity.json`. An entry older than the account is
+the deleted account's key, and the fix is the right entry, from the newest
+backup or snapshot that has one created after the account (as in (c)), not a
+change to the table. Otherwise no key opens the row. It is lost on the
+server, and devices keep their own copy. Remove that one row, with go-sync
+stopped, keeping its bytes (it is ciphertext) for 14 days:
+
+```sh
+docker compose stop gosync
+ddb get-item --table-name client-entity-dev --consistent-read \
+  --key '{"ClientID":{"S":"<ClientID>"},"ID":{"S":"<ID>"}}' > "bad-row-<ID>.json"
+ddb delete-item --table-name client-entity-dev \
+  --key '{"ClientID":{"S":"<ClientID>"},"ID":{"S":"<ID>"}}' \
+  --condition-expression 'begins_with(Specifics, :m)' \
+  --expression-attribute-values '{":m":{"B":"AE5HUwE="}}'
+docker compose start gosync
+```
+
+This is the one row deletion by hand this runbook allows. Repeat it for each
+ID the log names; the account's next sync names the next one, if any.
+
+**(c) An account whose key was made after the newest `vault.json` backup,
+after a restore** (identity logs `sealed without a key`, the account gets
+503). The key is not in any `vault.json` backup, but the nightly disk snapshot
+(`provision/gcloud.sh`, 14 days) holds `/data/vault.json` too. Take the entry
+from the newest snapshot made after the key's creation:
+
+1. Find the snapshot, make a disk from it and attach it to the VM, read-only:
+
+   ```sh
+   gcloud compute snapshots list --sort-by=~creationTimestamp
+   gcloud compute disks create vault-recover --source-snapshot <snapshot> --zone <zone>
+   gcloud compute instances attach-disk "$NAME" --disk vault-recover --device-name vault-recover --mode ro --zone <zone>
+   ```
+
+2. On the VM, read the entry from the snapshot's file:
+
+   ```sh
+   sudo mkdir -p /mnt/vault-recover
+   sudo mount -o ro,noload /dev/disk/by-id/google-vault-recover-part1 /mnt/vault-recover
+   sudo cat /mnt/vault-recover/var/lib/docker/volumes/ngp-sync_identity_data/_data/vault.json \
+     | docker run --rm -i ghcr.io/jqlang/jq:1.7.1 '.keys["<ClientID>"]'
+   ```
+
+   With no entry, go back one snapshot. Check its `v`: if the master key has
+   been rotated since, the entry needs `VAULT_MASTER_KEY_OLD` set to that
+   version's key, as after a restore ("Rotating the master key", step 7).
+3. Stop identity, copy the file out, add the entry, copy it back, start
+   identity, as in (a). Use `.keys["<ClientID>"] = <entry>` in place of the
+   `del(…)`, with the entry pasted exactly.
+4. Unmount, detach and delete the disk:
+   `sudo umount /mnt/vault-recover`, then
+   `gcloud compute instances detach-disk "$NAME" --disk vault-recover --zone <zone>` and
+   `gcloud compute disks delete vault-recover --zone <zone>`.
+
+If no snapshot has the entry, the account's synced data on the server is
+lost, and no new key can be made for it while its sealed rows remain.
+The person deletes their account on the account page (the wipe removes the
+rows) and signs in again. Their devices keep their local copies and upload
+them again once sync is on.
+
+**Rehearsing**, in a local stack with an account that has synced and is
+marked (`docker compose exec identity grep '"sealed"' /data/vault.json`):
+
+- (a): make one of its rows readable, then expect 500 and recover:
+  `ddb update-item --table-name client-entity-dev --key '{"ClientID":{"S":"<ClientID>"},"ID":{"S":"<ID>"}}' --update-expression 'SET Specifics = :p' --expression-attribute-values '{":p":{"B":"Cg=="}}'`.
+- (b): give one row the magic and bytes that do not open:
+  the same command with `{":p":{"B":"AE5HUwEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}`.
+- (c): with identity stopped, remove the account's entry from `vault.json`
+  (`del(.keys["<ClientID>"])`), keep the removed entry in a file standing in
+  for the snapshot, start identity, expect 503, and add it back as step 3
+  says.
+
+Find a row's ID with `ddb query --table-name client-entity-dev
+--key-condition-expression 'ClientID = :c' --filter-expression
+'attribute_exists(DataType)' --expression-attribute-values
+'{":c":{"S":"<ClientID>"}}' --query 'Items[].ID.S' --output text`.
 
 ### Removing a device
 

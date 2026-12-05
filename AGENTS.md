@@ -108,7 +108,12 @@ It does not cover gosync, which needs DynamoDB and Redis:
   complete walk of its partition, following `LastEvaluatedKey` to the end,
   found no row without the magic. Removing a device calls go-sync's
   `/admin/vault/forget` (`identity/vault_forget.go`); a failure there never
-  fails the removal.
+  fails the removal. The wipe drops the account's keys first and waits for
+  its sync requests in flight (`BeginWipe`, ADR 0012) before it deletes a row,
+  and a request whose counter moved writes nothing more: a sealed row that
+  outlived a wipe would lock out the same person signing up again. go-sync's
+  production image is built off the VM and loaded there, never built on the
+  e2-micro (`docs/runbooks/key-vault.md`, "Deploying it").
 - **A session or access token counts only for the account that exists now**
   (`currentAccount`, `identity/session.go`, ADR 0008): a user record, and
   issued no earlier than its `CreatedAt`, in whole seconds. Read a session only

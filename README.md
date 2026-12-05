@@ -23,9 +23,14 @@ browser ──(bearer JWT)──► sync.ngp.one (go-sync) ──► dynamodb-lo
 
 Chromium encrypts passwords and a few similar types with its keystore key,
 which the server derives itself (`KeystoreKeyForClient`). Everything else
-arrives readable. go-sync then encrypts every item before it stores it, with a
-per-account data key from identity's vault (ADR 0010), so a copy of the sync
-table or of Redis on its own shows only ciphertext for contents and titles.
+arrives readable. go-sync then encrypts each item's contents and titles before
+it stores them, with a per-account data key from identity's vault (ADR 0010),
+and seals older rows as their accounts sync. In a copy of the sync table or of
+Redis on its own, the rows sealed so far show only ciphertext for contents and
+titles. What stays readable: rows not sealed yet (and accounts `seal-idle`
+leaves), each row's keys and ClientID, the client-tag hashes (an unsalted
+SHA-1 of inputs that can often be guessed), and a row's other attributes, such
+as its times, type and parent (`docs/runbooks/key-vault.md` lists them).
 The server holds the keys and can read synced data. NGP Browser
 removes Chromium's sync setup page, so no sync passphrase can be set and sync is
 never end-to-end encrypted.
