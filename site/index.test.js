@@ -547,6 +547,18 @@ test('privacy.html: Delete my account in Your choices', () => {
   assert.ok(!mainText(src).includes('You can ask us to delete your account and synced data at any time.'));
 });
 
+// The phone's own Delete everything row (ngp-sync#26): the whole bullet, word
+// for word, so the sentence cannot land elsewhere and the rest cannot drift.
+test('privacy.html: the On the phone bullet, word for word', () => {
+  const items = [...read('privacy.html').matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  const phone = items.filter((t) => t.startsWith('On the phone.'));
+  assert.equal(phone.length, 1, 'one On the phone bullet');
+  assert.equal(
+    phone[0],
+    'On the phone. NGP keeps what it needs on the phone, such as recent notifications and conversations, your memories, and photos you kept (for 14 days). It stays out of Android’s cloud backup. Uninstalling NGP Phone, or clearing its storage in Android’s Settings, deletes everything it keeps. Settings > Delete everything NGP keeps does the same.',
+  );
+});
+
 test('site pages: no email address', () => {
   for (const { name, src } of pages()) {
     // CSS at-rules (@media) are not addresses; everything outside <style> is checked.
