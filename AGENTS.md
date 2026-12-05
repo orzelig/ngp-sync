@@ -118,10 +118,14 @@ It does not cover gosync, which needs DynamoDB and Redis:
   outlived a wipe would lock out the same person signing up again. go-sync's
   production image is built off the VM and loaded there, never built on the
   e2-micro (`docs/runbooks/key-vault.md`, "Deploying it").
-- **The web viewer is GET only and opens four data types only**
+- **The web viewer is GET only and shows four data types only**
   (`identity/viewer*.go`, ADR 0013): bookmarks 32904, history 963985, open
-  tabs 50119 and reading list 411028. It asks the vault in process with
-  `Vault.Get`, after the sign-in check, never creates a data key, and never
+  tabs 50119 and reading list 411028, plus history delete directives 150251,
+  read only to leave deleted history off the history page and never shown.
+  What one view keeps is capped and budgeted (16 MB; past it, 503), so a
+  hostile row cannot make identity run out of memory. Once an account's
+  vault entry is marked sealed, a row without the magic is not shown. It
+  asks the vault in process with `Vault.Get`, after the sign-in check, never creates a data key, and never
   calls `/vault/unwrap` or `/vault/create`. It reads the sync table with
   `Query` and `BatchGetItem` only. Identity has no function that seals a row.
   A change to which kinds the viewer shows changes `site/privacy.html` in the

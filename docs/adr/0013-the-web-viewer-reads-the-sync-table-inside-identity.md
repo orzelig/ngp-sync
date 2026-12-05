@@ -40,8 +40,39 @@ them, and this record keeps them.
   base64url of `<mtime>|<ID>`, and the server rebuilds the start key with the
   session's own ClientID. **Bookmarks and open tabs read the whole kind per
   view**, because folder headings and device groups need every row. That read
-  is capped at 5,000 bookmark rows and 2,000 tab rows, keeps only the decoded
-  fields, and is shown 200 to a page (`?page=N`).
+  is capped at 5,000 bookmark rows and 2,000 tab rows, newest first (so over
+  the cap the oldest rows are left out), keeps only the decoded fields, and
+  is shown 200 to a page (`?page=N`).
+- **What one view keeps is bounded, whatever the rows hold.** go-sync takes
+  items up to DynamoDB's 400 KB, so one account could otherwise make one view
+  hold about a gigabyte. Each kept string is a copy cut to a cap (1 KB for a
+  title, folder or device name, 8 KB for a URL; a cut URL is never a link). A
+  folder heading is at most 512 bytes and 64 folders deep. A position is a
+  copy of at most 256 bytes. A tab keeps only the navigation it shows, and a
+  session header at most 2,000 tab ids. On top of these, each view has a 16 MB
+  budget for what it keeps. A view that would go past it answers 503, never a
+  partial page. A memory limit on the container is a deploy change, left to
+  compose.
+- **The history page leaves out what the account's devices deleted.**
+  Chromium does not mark a history row deleted when someone clears history.
+  It syncs a history delete directive (data type 150251), which go-sync stores
+  and never applies, and the rows stay until they expire after 14 days. So the
+  history page reads the account's directives (at most 5,000, deleted ones
+  included, since a device deletes a directive once it has applied it) and
+  hides every visit they cover: by global ID (the visit time), by time range,
+  and by URL up to a time, with Chromium's meaning. Directives are opened only
+  to filter and are never shown. One that does not open hides nothing and is
+  counted. Over 5,000 directives the page answers 503, never a page that might
+  show deleted history.
+- **Once an account's vault entry is marked sealed, a row without the magic
+  could not be shown**, as go-sync's own response guard refuses it (ADR 0012).
+  Before the mark, such a row is read as it is.
+- **The open tabs page shows only the tabs a device's header row lists.** A
+  device whose header row is missing, could not be shown or was past the cap
+  shows nothing: its tab rows may be closed tabs Chromium keeps for reuse.
+- **HEAD reads neither the vault nor the table**, and the list page's counts
+  take the account's read slot, like a kind page. Without one, the list page
+  shows no counts.
 - **Bookmark order is a byte compare of `custom_compressed_v1`**, which
   Chromium builds to sort like the uncompressed position. There is no
   decompression. The top folders are the rows tagged `bookmark_bar`,
@@ -49,8 +80,8 @@ them, and this record keeps them.
   Chromium's fixed UUIDs.
 - **The index is asked with `begins_with(DataTypeMtime, "<type>#")`.** Each
   row's own `DataType` is checked before it is opened. Only 32904, 963985,
-  50119 and 411028 are ever opened, as a Go type with no entry for a bare
-  number.
+  50119 and 411028 are ever opened for a page, and 150251 only to filter
+  history, as a Go type with no entry for a bare number.
 - **With the vault off, an entry that does not open, or the table
   unreachable, a kind page answers 503.** It never shows a partial list that
   looks complete. Some rows cannot be shown: one that does not open, one whose
@@ -104,6 +135,9 @@ them, and this record keeps them.
 - go-sync changes the sealed format, the table's attributes or the index.
 - A fifth kind is wanted on the web, passwords especially. That is Or's call,
   and it changes `site/privacy.html` in the same pull request.
-- Accounts outgrow the caps: many more than 5,000 bookmarks, or a read that
+- Accounts outgrow the caps: many more than 5,000 bookmarks or history delete
+  directives, a real account that goes past the 16 MB budget, or a read that
   no longer fits in 20 seconds.
+- go-sync starts applying history delete directives on the server, or
+  Chromium changes how it deletes synced history.
 - A passkey-only account appears. Its viewer is #32.
