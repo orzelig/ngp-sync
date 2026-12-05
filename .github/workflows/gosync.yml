@@ -75,7 +75,7 @@ jobs:
             fi
           done
           if [ -n "$INPUT_REF" ]; then
-            if ! printf '%s' "$INPUT_REF" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
+            if ! [[ $INPUT_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
               echo "::error::go_sync_ref is not a plain ref name"
               exit 1
             fi
@@ -173,11 +173,11 @@ jobs:
 
       - name: the ref
         run: |
-          if [ -n "$GO_SYNC_REF" ] && ! printf '%s' "$GO_SYNC_REF" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._/-]*$'; then
+          if [ -n "$GO_SYNC_REF" ] && ! [[ $GO_SYNC_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
             echo "::error::go_sync_ref is not a plain ref name"
             exit 1
           fi
-          echo "GO_SYNC_REF: ${GO_SYNC_REF:-compose's default}"
+          echo "GO_SYNC_REF: ${GO_SYNC_REF:-the compose default}"
 
       - name: go test
         run: docker compose --profile test run --rm gosync-test
