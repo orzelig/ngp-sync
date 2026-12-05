@@ -38,7 +38,7 @@ func newViewerEnv(t *testing.T) *viewerEnv {
 		e.calls = append(e.calls, "session")
 		return session(r)
 	}
-	v.key = func(xid string) ([]byte, bool, error) {
+	v.key = func(xid string) ([]byte, bool, bool, error) {
 		e.calls = append(e.calls, "key")
 		return key(xid)
 	}
@@ -678,5 +678,86 @@ func TestViewerOneSlotPerAccount(t *testing.T) {
 	relB()
 	if len(v.slots) != 0 || len(v.reading) != 0 {
 		t.Fatalf("after release: %d slots, %d accounts reading", len(v.slots), len(v.reading))
+	}
+}
+
+// V: once the account's vault entry is marked sealed, a row without the
+// magic is counted as could not be shown and none of it is printed, as
+// go-sync's own response guard refuses it (ADR 0012).
+func TestViewerSealedAccount(t *testing.T) {
+	e := newViewerEnv(t)
+	key := e.dataKey()
+	e.seedAll(key)
+	secret := "PLANTED-UNSEALED-ROW"
+	e.seed(nil, "planted", 32904, 9, bookmarkSpec("g-p", topFolders[0].uuid, secret, "https://planted.example/", false, []byte{9}), nil)
+	c := e.sessionCookie()
+	if body := e.get("/account/data/bookmarks", c).Body.String(); !strings.Contains(body, secret) {
+		t.Fatal("before the mark, an unsealed row is read as it is")
+	}
+	if err := e.v.markSealed(testCID); err != nil {
+		t.Fatal(err)
+	}
+	body := e.get("/account/data/bookmarks", c).Body.String()
+	if strings.Contains(body, secret) || strings.Contains(body, "planted.example") ||
+		!strings.Contains(body, "1 item could not be shown.") || !strings.Contains(body, "A bookmark") {
+		t.Fatalf("sealed account:\n%s", body)
+	}
+}
+
+// V: HEAD answers the page's headers with no body, and reads neither the
+// vault nor the table. Signed out, it is the same redirect as GET.
+func TestViewerHead(t *testing.T) {
+	e := newViewerEnv(t)
+	e.seedAll(e.dataKey())
+	c := e.sessionCookie()
+	for _, p := range viewerPaths {
+		e.calls = nil
+		req := httptest.NewRequest(http.MethodHead, p, nil)
+		req.AddCookie(c)
+		rec := e.do(req)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 0 {
+			t.Errorf("HEAD %s: %d, %d bytes", p, rec.Code, rec.Body.Len())
+		}
+		assertViewerHeaders(t, "HEAD "+p, rec)
+		for _, call := range e.calls {
+			if call != "session" {
+				t.Errorf("HEAD %s: %v", p, e.calls)
+			}
+		}
+		rec = e.do(httptest.NewRequest(http.MethodHead, p, nil))
+		if rec.Code != http.StatusFound {
+			t.Errorf("signed-out HEAD %s: %d", p, rec.Code)
+		}
+	}
+	if n := e.dyn.requests(); n != 0 {
+		t.Fatalf("HEAD read the table %d times", n)
+	}
+}
+
+// V: the list page's counts read the table under the account's read slot.
+// While the account's one read runs, the page has no counts and reads
+// nothing.
+func TestViewerListUsesSlot(t *testing.T) {
+	e := newViewerEnv(t)
+	e.seedAll(e.dataKey())
+	c := e.sessionCookie()
+	e.view.slotWait = 20 * time.Millisecond
+	release, err := e.view.acquire(context.Background(), testCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := e.get("/account/data", c)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `class="scount"`) {
+		t.Fatalf("list page while the account reads: %d\n%s", rec.Code, rec.Body)
+	}
+	if n := e.dyn.requests(); n != 0 {
+		t.Fatalf("the list page read the table %d times without a slot", n)
+	}
+	release()
+	if body := e.get("/account/data", c).Body.String(); !strings.Contains(body, `class="scount"`) {
+		t.Fatal("no counts once the slot is free")
+	}
+	if len(e.view.reading) != 0 || len(e.view.slots) != 0 {
+		t.Fatal("the list page kept its slot")
 	}
 }

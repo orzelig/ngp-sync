@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,12 +13,14 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // dynStandIn is a stand-in DynamoDB for the viewer's tests. It answers Query
@@ -313,7 +317,7 @@ func texts(p kindPage) []string {
 
 func readOK(t *testing.T, r *syncReader, k *viewKind, key []byte, after *rowKey, page int) kindPage {
 	t.Helper()
-	p, err := r.readKind(context.Background(), k, key, readerCID, after, page, time.Now())
+	p, err := r.readKind(context.Background(), k, rowOpener{clientID: readerCID, key: key}, after, page, time.Now())
 	if err != nil {
 		t.Fatalf("%s: %v", k.path, err)
 	}
@@ -388,8 +392,9 @@ func TestReadHistory(t *testing.T) {
 	}
 }
 
-// R (check 14): device groups, closed tabs, the current navigation, a
-// session without a header.
+// R (check 14): device groups, closed tabs, the current navigation. A
+// session without a header row shows nothing: its tab rows may be closed
+// tabs, and only a header says which tabs are open.
 func TestReadTabs(t *testing.T) {
 	s, r := readerFor(t)
 	s.put(readerCID, "ha", 50119, 200, tabHeaderSpec("sa", "Mac", 2, 1), nil)
@@ -400,10 +405,10 @@ func TestReadTabs(t *testing.T) {
 	s.put(readerCID, "tb7", 50119, 13, tabSpec("sb", 7, 5, [2]string{"B seven", "https://b7.example/"}), nil)
 	s.put(readerCID, "tc", 50119, 14, tabSpec("sc", 1, 0, [2]string{"Orphan", "https://orphan.example/"}), nil)
 	p := readOK(t, r, kindTabs, nil, nil, 1)
-	if len(p.Groups) != 3 {
+	if len(p.Groups) != 2 {
 		t.Fatalf("groups: %+v", p.Groups)
 	}
-	want := []string{"Mac|A two|", "Mac|A one|", "Mac|B seven|", "Unnamed device|Orphan|"}
+	want := []string{"Mac|A two|", "Mac|A one|", "Mac|B seven|"}
 	if got := texts(p); !reflect.DeepEqual(got, want) {
 		t.Fatalf("tabs:\n got %q\nwant %q", got, want)
 	}
@@ -503,5 +508,222 @@ func TestViewerSourceReadOnly(t *testing.T) {
 				t.Errorf("%s contains %s", f, bad)
 			}
 		}
+	}
+}
+
+// --- Bounded memory (one account cannot run identity out of memory) --------
+
+// R: one folder with a title of about 390 KB holding 2,450 sub-folders of one
+// bookmark each, about 1 MB stored. Before the caps, every sub-folder built a
+// heading holding the whole title, and one view allocated about 1 GB and
+// kept 200 of those headings (about 78 MB) on page 1. Now every heading is
+// at most viewMaxHeading bytes and the whole view allocates a bounded amount.
+func TestReadHostileBookmarksBounded(t *testing.T) {
+	s, r := readerFor(t)
+	bar := topFolders[0].uuid
+	huge := strings.Repeat("Ä", 195_000) // 390,000 bytes, a two-byte rune each
+	s.put(readerCID, "huge", 32904, 1, bookmarkSpec("g-huge", bar, huge, "", true, []byte{1}), nil)
+	const subs = 2450
+	for i := range subs {
+		pos := []byte{byte(i >> 8), byte(i)}
+		s.put(readerCID, fmt.Sprintf("f%04d", i), 32904, int64(2+i), bookmarkSpec(fmt.Sprintf("g-f%d", i), "g-huge", fmt.Sprintf("Sub %d", i), "", true, pos), nil)
+		s.put(readerCID, fmt.Sprintf("m%04d", i), 32904, int64(2+i), bookmarkSpec(fmt.Sprintf("g-m%d", i), fmt.Sprintf("g-f%d", i), fmt.Sprintf("Mark %d", i), "https://m.example/", false, nil), nil)
+	}
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	p := readOK(t, r, kindBookmarks, nil, nil, 1)
+	runtime.ReadMemStats(&after)
+
+	if p.Truncated || len(texts(p)) != viewPageSize || p.Next != pageQuery(2) {
+		t.Fatalf("page 1: %d items, next %q, truncated %v", len(texts(p)), p.Next, p.Truncated)
+	}
+	kept := 0
+	for _, g := range p.Groups {
+		if len(g.Heading) > viewMaxHeading+len(textEllipsis) {
+			t.Fatalf("a heading of %d bytes", len(g.Heading))
+		}
+		if !utf8.ValidString(g.Heading) {
+			t.Fatal("a heading was cut inside a character")
+		}
+		kept += len(g.Heading)
+	}
+	if kept > viewPageSize*(viewMaxHeading+len(textEllipsis)) {
+		t.Fatalf("page 1 keeps %d bytes of headings", kept)
+	}
+	// Everything the read allocated, the stand-in table's answers included.
+	// Without the caps this is about 1 GB.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 256<<20 {
+		t.Fatalf("one view allocated %d MB", alloc>>20)
+	}
+}
+
+// R: a view that would keep more than its budget is an error (the 503 page),
+// never a partial page.
+func TestReadBudget(t *testing.T) {
+	s, r := readerFor(t)
+	long := "https://long.example/" + strings.Repeat("a", viewMaxURL)
+	for i := range 50 {
+		s.put(readerCID, fmt.Sprintf("r%02d", i), 411028, int64(i), readingSpec(strings.Repeat("t", viewMaxTitle), long, 0), nil)
+	}
+	r.budget = 100 << 10 // 50 items of about 9 KB each do not fit in 100 KB
+	if _, err := r.readKind(context.Background(), kindReadingList, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewBudget) {
+		t.Fatalf("over the budget: %v", err)
+	}
+	r.budget = 0
+	p := readOK(t, r, kindReadingList, nil, nil, 1)
+	it := p.Groups[0].Items[0]
+	if len(it.Text) > viewMaxTitle || !textCut(it.URL, viewMaxURL) || it.Link {
+		t.Fatalf("a cut item: text %d bytes, URL %d bytes, link %v", len(it.Text), len(it.URL), it.Link)
+	}
+}
+
+// R: the whole-kind reads read newest first, so over the cap it is the
+// oldest rows that are left out.
+func TestReadAllKeysNewestFirst(t *testing.T) {
+	s, r := readerFor(t)
+	for i := range 5 {
+		s.put(readerCID, fmt.Sprintf("r%d", i), 411028, int64(100+i), readingSpec("x", "https://x.example/", 0), nil)
+	}
+	keys, over, err := r.allKeys(context.Background(), readerCID, kindReadingList, 3)
+	if err != nil || !over {
+		t.Fatalf("allKeys: %v over %v", err, over)
+	}
+	var ids []string
+	for _, k := range keys {
+		ids = append(ids, k.ID)
+	}
+	if !reflect.DeepEqual(ids, []string{"r4", "r3", "r2"}) {
+		t.Fatalf("keys %v", ids)
+	}
+}
+
+// R: a device whose header row does not open shows none of its tab rows.
+func TestReadTabsHeaderNotShown(t *testing.T) {
+	s, r := readerFor(t)
+	s.put(readerCID, "h", 50119, 20, []byte("not specifics"), nil)
+	s.put(readerCID, "t1", 50119, 10, tabSpec("sa", 1, 0, [2]string{"Freed tab", "https://freed.example/"}), nil)
+	p := readOK(t, r, kindTabs, nil, nil, 1)
+	if len(texts(p)) != 0 || p.Hidden != 1 || !p.Empty {
+		t.Fatalf("tabs: %q hidden %d", texts(p), p.Hidden)
+	}
+}
+
+// --- History delete directives ----------------------------------------------
+
+// history_delete_directive_specifics.proto, in EntitySpecifics field 150251:
+// global_id_directive 1 (global_id 1), time_range_directive 2
+// (start_time_usec 1, end_time_usec 2), url_directive 3 (url 1,
+// end_time_usec 2).
+func globalIDDirective(visits ...time.Time) []byte {
+	var ids []byte
+	for _, v := range visits {
+		ids = append(ids, pbVar(1, uint64(v.UnixMicro()+windowsEpochDelta))...)
+	}
+	return pbMsg(150251, pbMsg(1, ids))
+}
+
+func rangeDirective(from, to time.Time) []byte {
+	return pbMsg(150251, pbMsg(2, pbVar(1, uint64(from.UnixMicro())), pbVar(2, uint64(to.UnixMicro()))))
+}
+
+func urlDirective(u string, until time.Time) []byte {
+	return pbMsg(150251, pbMsg(3, pbStr(1, u), pbVar(2, uint64(until.UnixMicro()))))
+}
+
+func TestReadHistoryDeleteDirectives(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	seed := func(s *dynStandIn) {
+		for i := range 6 {
+			s.put(readerCID, fmt.Sprintf("h%d", i), 963985, int64(10+i),
+				historySpec(at.Add(time.Duration(i)*time.Hour).UnixMicro(), fmt.Sprintf("Visit %d", i), fmt.Sprintf("https://v%d.example/", i)), nil)
+		}
+	}
+	visit := func(i int) time.Time { return at.Add(time.Duration(i) * time.Hour) }
+	shown := func(p kindPage) []string {
+		var out []string
+		for _, s := range texts(p) {
+			out = append(out, strings.Split(s, "|")[1])
+		}
+		sort.Strings(out)
+		return out
+	}
+	del := map[string]any{"Deleted": map[string]bool{"BOOL": true}}
+
+	cases := []struct {
+		name       string
+		directives map[string][]byte
+		extra      map[string]map[string]any
+		want       []string
+		hidden     int
+	}{
+		{"none", nil, nil, []string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+		{"global ids", map[string][]byte{"d": globalIDDirective(visit(1), visit(4))}, nil,
+			[]string{"Visit 0", "Visit 2", "Visit 3", "Visit 5"}, 0},
+		{"time range, both ends inclusive", map[string][]byte{"d": rangeDirective(visit(2), visit(3))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 4", "Visit 5"}, 0},
+		{"url up to a time", map[string][]byte{
+			"d1": urlDirective("https://v0.example/", visit(0)),       // the visit is at the end time: deleted
+			"d2": urlDirective("https://v5.example/", visit(4)),       // the visit is after it: kept
+			"d3": urlDirective("https://redirect.example/", visit(1)), // an earlier redirect entry's url
+		}, nil, []string{"Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+		{"clear all", map[string][]byte{"d": rangeDirective(time.UnixMicro(0), at.Add(24*time.Hour))}, nil, nil, 0},
+		{"a directive the client deleted after applying it still applies",
+			map[string][]byte{"d": globalIDDirective(visit(0))}, map[string]map[string]any{"d": del},
+			[]string{"Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+		{"a directive that does not open hides nothing and is counted",
+			map[string][]byte{"bad": []byte("not specifics"), "gone": []byte("not specifics either")},
+			map[string]map[string]any{"gone": del},
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 1},
+		{"a range with one end is not applied",
+			map[string][]byte{"d": pbMsg(150251, pbMsg(2, pbVar(1, 0)))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, r := readerFor(t)
+			seed(s)
+			for id, spec := range c.directives {
+				s.put(readerCID, id, 150251, 100, spec, c.extra[id])
+			}
+			p := readOK(t, r, kindHistory, nil, nil, 1)
+			if got := shown(p); !reflect.DeepEqual(got, c.want) || p.Hidden != c.hidden {
+				t.Fatalf("shown %q hidden %d, want %q hidden %d", got, p.Hidden, c.want, c.hidden)
+			}
+		})
+	}
+
+	// The directives are read only to filter: no directive is shown, and
+	// more of them than the cap is the 503 page rather than a page that
+	// might show deleted history.
+	s, r := readerFor(t)
+	seed(s)
+	for i := range viewDirectiveCap + 1 {
+		s.put(readerCID, fmt.Sprintf("d%05d", i), 150251, int64(i), globalIDDirective(visit(0)), nil)
+	}
+	if _, err := r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewDirectives) {
+		t.Fatalf("over the directive cap: %v", err)
+	}
+}
+
+// R: in an account whose vault entry is marked sealed, a row without the
+// magic could not be shown; a sealed row is shown.
+func TestReadSealedAccountUnsealedRow(t *testing.T) {
+	s, r := readerFor(t)
+	key := bytes.Repeat([]byte{9}, dataKeySize)
+	s.put(readerCID, "plain", 411028, 1, readingSpec("Plain", "https://plain.example/", 0), nil)
+	s.put(readerCID, "sealed", 411028, 2, testSeal(key, readerCID, "sealed", nil, nil, readingSpec("Sealed", "https://sealed.example/", 0)), nil)
+	p, err := r.readKind(context.Background(), kindReadingList, rowOpener{clientID: readerCID, key: key, sealed: true}, nil, 1, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := texts(p); !reflect.DeepEqual(got, []string{"|Sealed|Unread"}) || p.Hidden != 1 {
+		t.Fatalf("sealed account: %q hidden %d", got, p.Hidden)
+	}
+	// Before the entry is marked sealed, the plain row is read as it is.
+	p = readOK(t, r, kindReadingList, key, nil, 1)
+	if len(texts(p)) != 2 || p.Hidden != 0 {
+		t.Fatalf("not yet sealed: %q hidden %d", texts(p), p.Hidden)
 	}
 }

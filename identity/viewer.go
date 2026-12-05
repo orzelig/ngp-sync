@@ -41,9 +41,10 @@ type viewer struct {
 	clearStale func(http.ResponseWriter, *http.Request)
 	// live reports whether xid's account exists with no deletion in progress.
 	live func(xid string) bool
-	// key is xid's data key from the vault, found = false with no entry.
-	// errNoUser means the account is gone or being deleted.
-	key func(xid string) (key []byte, found bool, err error)
+	// key is xid's data key from the vault, found = false with no entry, and
+	// sealed when the entry is marked sealed. errNoUser means the account is
+	// gone or being deleted.
+	key func(xid string) (key []byte, sealed, found bool, err error)
 	// summary is the account page's per-type row counts (dynamo.go); nil
 	// when the table is not configured.
 	summary func(clientID string) ([]TypeCount, error)
@@ -122,19 +123,19 @@ func newAppViewer(a *App) *viewer {
 		live: func(xid string) bool {
 			return a.store.WithClientID(syncClientID(xid), func(string) error { return nil }) == nil
 		},
-		key: func(xid string) ([]byte, bool, error) {
+		key: func(xid string) ([]byte, bool, bool, error) {
 			if a.vault == nil {
-				return nil, false, errVaultOff
+				return nil, false, false, errVaultOff
 			}
 			clientID := syncClientID(xid)
 			var key []byte
-			var found bool
+			var sealed, found bool
 			err := a.store.WithClientID(clientID, func(string) error {
 				var err error
-				key, found, err = a.vault.Get(clientID)
+				key, sealed, found, err = a.vault.Get(clientID)
 				return err
 			})
-			return key, found, err
+			return key, sealed, found, err
 		},
 		slots:    make(chan struct{}, viewerReadSlots),
 		slotWait: viewerSlotWait,
@@ -196,17 +197,32 @@ func (v *viewer) handleList(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, viewerLoginPath, http.StatusFound)
 		return
 	}
+	if r.Method == http.MethodHead {
+		headOK(w)
+		return
+	}
 	counts := map[string]int{}
 	countsOK := false
 	if v.summary != nil {
-		if s, err := v.summary(syncClientID(xid)); err != nil {
-			log.Printf("viewer: counts for %s: the sync table could not be read", syncClientID(xid))
+		// The counts read the table too, so they take the account's read
+		// slot; without one the page has no counts.
+		clientID := syncClientID(xid)
+		ctx, cancel := context.WithTimeout(r.Context(), viewerReadTimeout)
+		release, err := v.acquire(ctx, clientID)
+		if err != nil {
+			log.Printf("viewer: counts for %s: %v", clientID, err)
+		} else if s, err := v.summary(clientID); err != nil {
+			log.Printf("viewer: counts for %s: the sync table could not be read", clientID)
 		} else {
 			countsOK = true
 			for _, t := range s {
 				counts[t.Name] = t.Count
 			}
 		}
+		if release != nil {
+			release()
+		}
+		cancel()
 	}
 	view := viewerView{
 		Title:    "Your synced data",
@@ -267,6 +283,16 @@ func (v *viewer) handleKind(w http.ResponseWriter, r *http.Request) {
 		pageN = n
 	}
 
+	if r.Method == http.MethodHead {
+		// HEAD reads neither the vault nor the table.
+		if !v.live(xid) {
+			http.Redirect(w, r, viewerLoginPath, http.StatusFound)
+			return
+		}
+		headOK(w)
+		return
+	}
+
 	if v.rows == nil {
 		v.unavailable(w, k, clientID, errViewTable)
 		return
@@ -280,7 +306,7 @@ func (v *viewer) handleKind(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	key, found, err := v.key(xid)
+	key, sealed, found, err := v.key(xid)
 	if errors.Is(err, errNoUser) {
 		http.Redirect(w, r, viewerLoginPath, http.StatusFound)
 		return
@@ -290,11 +316,12 @@ func (v *viewer) handleKind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found {
-		key = nil // no vault entry: no row is sealed, or none opens
+		key, sealed = nil, false // no vault entry: no row is sealed, or none opens
 	}
 	defer clear(key)
 
-	page, err := v.rows.readKind(ctx, k, key, clientID, after, pageN, v.now())
+	op := rowOpener{clientID: clientID, key: key, sealed: sealed}
+	page, err := v.rows.readKind(ctx, k, op, after, pageN, v.now())
 	if errors.Is(err, errNoSuchPage) {
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
@@ -343,6 +370,13 @@ func (v *viewer) unavailable(w http.ResponseWriter, k *viewKind, clientID string
 		BackText: "Your synced data",
 		Notes:    []string{"Your synced data can’t be shown right now. Try again in a few minutes."},
 	})
+}
+
+// headOK answers a signed-in HEAD: the page's headers and no body, with no
+// read of the vault or the table.
+func headOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
 }
 
 func hiddenLine(n int) string {

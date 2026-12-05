@@ -27,14 +27,22 @@ const (
 	viewBatchRetries  = 3    // asks again for UnprocessedKeys
 	viewBookmarkCap   = 5000 // bookmark rows read per view
 	viewTabsCap       = 2000 // open-tab rows read per view
+	viewDirectiveCap  = 5000 // history delete directive rows read per history view
 	viewMaxIDLen      = 256
 	viewMaxFolderPath = 64
+	viewMaxHeading    = 512 // a folder heading's path, in bytes
 	viewIndexName     = "ClientIDDataTypeMtimeIndex"
 	windowsEpochDelta = 11644473600000000 // microseconds from 1601-01-01 to 1970-01-01
+
+	// viewBudgetBytes bounds what one view keeps of the rows it reads
+	// (decoded fields, headings, page entries), whatever the rows hold. A
+	// view that would keep more answers 503, never a partial page.
+	viewBudgetBytes = 16 << 20
+	viewEntryCost   = 96 // a kept node, entry or map slot, besides its strings
 )
 
-// viewKind is one of the four kinds the viewer shows. Only the four values
-// below exist.
+// viewKind is one of the four kinds the viewer shows, or kindDirectives.
+// Only the five values below exist.
 type viewKind struct {
 	dataType uint64 // the EntitySpecifics field number, and go-sync's DataType
 	path     string // the page under /account/data/
@@ -47,19 +55,59 @@ var (
 	kindTabs        = &viewKind{dataType: 50119, path: "tabs", name: "Open tabs"}
 	kindReadingList = &viewKind{dataType: 411028, path: "reading-list", name: "Reading list"}
 	viewKinds       = []*viewKind{kindBookmarks, kindHistory, kindTabs, kindReadingList}
+
+	// kindDirectives is the account's history delete directives. They have
+	// no page and are never shown: the history page reads them only to leave
+	// out the visits the account's devices deleted (historyDeletes). go-sync
+	// stores them and never applies them, and Chromium deletes history by
+	// directive, not by marking the history rows deleted.
+	kindDirectives = &viewKind{dataType: 150251}
 )
 
 func (k *viewKind) prefix() string { return strconv.FormatUint(k.dataType, 10) + "#" }
 
 var (
-	errViewTable   = errors.New("the sync table could not be read")
-	errViewTimeout = errors.New("the read ran past its time limit")
-	errBadAfter    = errors.New("bad after")
+	errViewTable      = errors.New("the sync table could not be read")
+	errViewTimeout    = errors.New("the read ran past its time limit")
+	errViewBudget     = errors.New("the read kept more than its budget")
+	errViewDirectives = errors.New("more history delete directives than the cap")
+	errBadAfter       = errors.New("bad after")
 )
+
+// viewBudget is what one view may still keep, in bytes (viewBudgetBytes).
+type viewBudget struct{ left int }
+
+func newViewBudget(n int) *viewBudget {
+	if n <= 0 {
+		n = viewBudgetBytes
+	}
+	return &viewBudget{left: n}
+}
+
+// take charges n bytes, and is errViewBudget once the budget is spent.
+func (b *viewBudget) take(n int) error {
+	b.left -= n
+	if b.left < 0 {
+		return errViewBudget
+	}
+	return nil
+}
+
+// rowOpener opens one account's rows for one view.
+type rowOpener struct {
+	clientID string
+	key      []byte // nil when the account has no vault entry
+	// sealed is the vault entry's mark: every row was sealed, so a row
+	// without the magic is not read as it is (ADR 0012, as go-sync's own
+	// response guard).
+	sealed bool
+}
 
 // syncReader reads go-sync's table through identity's DynamoDB client.
 type syncReader struct {
 	d *dynamoClient
+	// budget is what one view may keep, in bytes; 0 is viewBudgetBytes.
+	budget int
 }
 
 // rowKey is a row's place in the index: its ID and the mtime in DataTypeMtime.
@@ -193,12 +241,13 @@ func indexKey(it map[string]json.RawMessage, k *viewKind) (rowKey, bool) {
 	return rowKey{ID: id, Mtime: mt}, true
 }
 
-// allKeys reads every key of kind k, up to limit. over is true when there
-// are more.
+// allKeys reads every key of kind k, up to limit, most recently changed
+// first, so over the cap it is the oldest rows that are left out. over is
+// true when there are more.
 func (r *syncReader) allKeys(ctx context.Context, clientID string, k *viewKind, limit int) (keys []rowKey, over bool, err error) {
 	var start *rowKey
 	for {
-		got, next, err := r.queryKeys(ctx, clientID, k, limit+1-len(keys), start, false)
+		got, next, err := r.queryKeys(ctx, clientID, k, limit+1-len(keys), start, true)
 		if err != nil {
 			return nil, false, err
 		}
@@ -343,20 +392,23 @@ func rowShown(row syncRow, k *viewKind, now time.Time) bool {
 }
 
 // kindSpecifics opens a row of kind k and returns its kind's message. ok is
-// false when it could not be shown: sealed with no key or not opening, the
-// browser's own `encrypted` field set, its kind's field missing, or bytes
-// that do not parse.
-func kindSpecifics(key []byte, clientID string, k *viewKind, row syncRow) ([]byte, bool) {
+// false when it could not be shown: sealed with no key or not opening, not
+// sealed in an account whose entry is marked sealed, the browser's own
+// `encrypted` field set, its kind's field missing, or bytes that do not
+// parse.
+func kindSpecifics(op rowOpener, k *viewKind, row syncRow) ([]byte, bool) {
 	spec := row.Specifics
 	if isSealed(spec) {
-		if key == nil {
+		if op.key == nil {
 			return nil, false
 		}
-		o, err := openSealed(key, clientID, row.ID, spec)
+		o, err := openSealed(op.key, op.clientID, row.ID, spec)
 		if err != nil {
 			return nil, false
 		}
 		spec = o.Specifics
+	} else if op.sealed {
+		return nil, false
 	}
 	inner, found, encrypted, err := entitySpecifics(spec, k.dataType)
 	if err != nil || encrypted || !found {
@@ -371,7 +423,7 @@ func kindSpecifics(key []byte, clientID string, k *viewKind, row syncRow) ([]byt
 type viewItem struct {
 	Text string // the title, or the URL when there is no title
 	URL  string
-	Link bool // URL is http or https with a host (safeLink)
+	Link bool // URL is http or https with a host (safeLink), and was not cut
 	Meta string
 }
 
@@ -398,8 +450,11 @@ func newItem(title, url, meta string) viewItem {
 	if text == "" {
 		text = url
 	}
-	return viewItem{Text: text, URL: url, Link: safeLink(url), Meta: meta}
+	return viewItem{Text: text, URL: url, Link: safeLink(url) && !textCut(url, viewMaxURL), Meta: meta}
 }
+
+// itemCost is what keeping one item costs the budget.
+func itemCost(title, url string) int { return viewEntryCost + len(title) + len(url) }
 
 // groupedEntry is an item with its group, before paging.
 type groupedEntry struct {
@@ -469,8 +524,101 @@ func historyTime(windowsMicros int64) string {
 	return time.UnixMicro(windowsMicros - windowsEpochDelta).UTC().Format("Jan 2, 2006, 15:04 UTC")
 }
 
-func (r *syncReader) readHistory(ctx context.Context, key []byte, clientID string, after *rowKey, now time.Time) (kindPage, error) {
-	rows, next, err := r.indexPage(ctx, clientID, kindHistory, after, now)
+// historyDeletes is what the account's history delete directives deleted,
+// with Chromium's meaning (components/history/core/browser/sync/
+// delete_directive_handler.cc): visits by global ID (the visit time since
+// 1601), visits in a time range, and visits to a URL up to a time.
+type historyDeletes struct {
+	ids    map[int64]bool
+	ranges [][2]int64 // Unix microseconds, inclusive
+	urls   map[string][]int64
+	// hidden counts the directives that could not be opened: they hide
+	// nothing and are counted on the history page.
+	hidden int
+}
+
+// urlAnyTime is a URL directive with no end time: every visit to the URL.
+const urlAnyTime = int64(1<<63 - 1)
+
+func (d *historyDeletes) add(dd deleteDirective) {
+	for _, id := range dd.GlobalIDs {
+		d.ids[id] = true
+	}
+	if dd.HasRange && dd.RangeStart <= dd.RangeEnd {
+		d.ranges = append(d.ranges, [2]int64{dd.RangeStart, dd.RangeEnd})
+	}
+	if dd.HasURL && dd.URL != "" && !textCut(dd.URL, viewMaxURL) {
+		end := urlAnyTime
+		if dd.URLHasEnd {
+			end = dd.URLEnd
+		}
+		d.urls[dd.URL] = append(d.urls[dd.URL], end)
+	}
+}
+
+// covers reports whether a history row was deleted by a directive.
+func (d *historyDeletes) covers(h historyFields) bool {
+	if d.ids[h.VisitTime] {
+		return true
+	}
+	unix := h.VisitTime - windowsEpochDelta
+	for _, r := range d.ranges {
+		if unix >= r[0] && unix <= r[1] {
+			return true
+		}
+	}
+	for _, u := range h.URLs {
+		for _, end := range d.urls[u] {
+			if unix <= end {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// readDeletes reads every history delete directive of the account. A
+// directive marked deleted is still read: Chromium deletes a directive once
+// it has applied it, which does not bring the history back, and go-sync
+// never applied it. One that is deleted and no longer decodes is dropped
+// uncounted; one that is not deleted and does not open is counted. More
+// directives than viewDirectiveCap is an error: a page that might show
+// deleted history is not shown.
+func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *viewBudget) (*historyDeletes, error) {
+	d := &historyDeletes{ids: map[int64]bool{}, urls: map[string][]int64{}}
+	keep := func(row syncRow) bool { return row.DataType == kindDirectives.dataType }
+	over, err := r.eachRow(ctx, op.clientID, kindDirectives, viewDirectiveCap, keep, func(row syncRow) error {
+		inner, ok := kindSpecifics(op, kindDirectives, row)
+		var dd deleteDirective
+		if ok {
+			var err error
+			dd, err = decodeDeleteDirective(inner)
+			ok = err == nil
+		}
+		if !ok {
+			if !row.Deleted {
+				d.hidden++
+			}
+			return nil
+		}
+		d.add(dd)
+		return budget.take(viewEntryCost + 16*len(dd.GlobalIDs) + 2*len(dd.URL))
+	})
+	if err != nil {
+		return nil, err
+	}
+	if over {
+		return nil, errViewDirectives
+	}
+	return d, nil
+}
+
+func (r *syncReader) readHistory(ctx context.Context, op rowOpener, after *rowKey, now time.Time, budget *viewBudget) (kindPage, error) {
+	deletes, err := r.readDeletes(ctx, op, budget)
+	if err != nil {
+		return kindPage{}, err
+	}
+	rows, next, err := r.indexPage(ctx, op.clientID, kindHistory, after, now)
 	if err != nil {
 		return kindPage{}, err
 	}
@@ -479,9 +627,9 @@ func (r *syncReader) readHistory(ctx context.Context, key []byte, clientID strin
 		item viewItem
 	}
 	var visits []visit
-	var page kindPage
+	page := kindPage{Hidden: deletes.hidden}
 	for _, row := range rows {
-		inner, ok := kindSpecifics(key, clientID, kindHistory, row)
+		inner, ok := kindSpecifics(op, kindHistory, row)
 		var h historyFields
 		if ok {
 			h, ok = decodeHistoryOK(inner)
@@ -489,6 +637,12 @@ func (r *syncReader) readHistory(ctx context.Context, key []byte, clientID strin
 		if !ok || !h.HasEntry {
 			page.Hidden++
 			continue
+		}
+		if deletes.covers(h) {
+			continue // deleted on a device: not shown and not counted
+		}
+		if err := budget.take(itemCost(h.Title, h.URL)); err != nil {
+			return kindPage{}, err
 		}
 		visits = append(visits, visit{h.VisitTime, newItem(h.Title, h.URL, historyTime(h.VisitTime))})
 	}
@@ -501,7 +655,7 @@ func (r *syncReader) readHistory(ctx context.Context, key []byte, clientID strin
 		page.Groups = []viewGroup{g}
 	}
 	page.Next = next
-	page.Empty = after == nil && len(rows) == 0 && next == ""
+	page.Empty = after == nil && len(visits) == 0 && page.Hidden == 0 && next == ""
 	return page, nil
 }
 
@@ -510,15 +664,15 @@ func decodeHistoryOK(b []byte) (historyFields, bool) {
 	return h, err == nil
 }
 
-func (r *syncReader) readReadingList(ctx context.Context, key []byte, clientID string, after *rowKey, now time.Time) (kindPage, error) {
-	rows, next, err := r.indexPage(ctx, clientID, kindReadingList, after, now)
+func (r *syncReader) readReadingList(ctx context.Context, op rowOpener, after *rowKey, now time.Time, budget *viewBudget) (kindPage, error) {
+	rows, next, err := r.indexPage(ctx, op.clientID, kindReadingList, after, now)
 	if err != nil {
 		return kindPage{}, err
 	}
 	var page kindPage
 	g := viewGroup{}
 	for _, row := range rows {
-		inner, ok := kindSpecifics(key, clientID, kindReadingList, row)
+		inner, ok := kindSpecifics(op, kindReadingList, row)
 		if !ok {
 			page.Hidden++
 			continue
@@ -532,6 +686,9 @@ func (r *syncReader) readReadingList(ctx context.Context, key []byte, clientID s
 		if e.Status == readingListRead {
 			status = "Read"
 		}
+		if err := budget.take(itemCost(e.Title, e.URL)); err != nil {
+			return kindPage{}, err
+		}
 		g.Items = append(g.Items, newItem(e.Title, e.URL, status))
 	}
 	if len(g.Items) > 0 {
@@ -544,13 +701,16 @@ func (r *syncReader) readReadingList(ctx context.Context, key []byte, clientID s
 
 // --- Bookmarks and open tabs: the whole kind per view -----------------------
 
-// eachRow reads every row of kind k, up to limit, in batches: fn sees each
-// row that is shown, and the batch's bytes are dropped before the next one is
-// fetched.
-func (r *syncReader) eachRow(ctx context.Context, clientID string, k *viewKind, limit int, now time.Time, fn func(syncRow)) (over bool, err error) {
+// eachRow reads every row of kind k, up to limit, most recently changed
+// first, in batches: fn sees each row keep accepts, and the batch's bytes are
+// dropped before the next one is fetched. An error from fn ends the read.
+func (r *syncReader) eachRow(ctx context.Context, clientID string, k *viewKind, limit int, keep func(syncRow) bool, fn func(syncRow) error) (over bool, err error) {
 	keys, over, err := r.allKeys(ctx, clientID, k, limit)
 	if err != nil {
 		return false, err
+	}
+	if over && k == kindDirectives {
+		return true, nil // the history page is not shown at all: read no row
 	}
 	for i := 0; i < len(keys); i += viewBatchSize {
 		batch := keys[i:min(i+viewBatchSize, len(keys))]
@@ -563,12 +723,19 @@ func (r *syncReader) eachRow(ctx context.Context, clientID string, k *viewKind, 
 			return false, err
 		}
 		for _, row := range rows {
-			if rowShown(row, k, now) {
-				fn(row)
+			if keep(row) {
+				if err := fn(row); err != nil {
+					return false, err
+				}
 			}
 		}
 	}
 	return over, nil
+}
+
+// shownRows is eachRow's keep for a kind page: rowShown.
+func shownRows(k *viewKind, now time.Time) func(syncRow) bool {
+	return func(row syncRow) bool { return rowShown(row, k, now) }
 }
 
 // Chromium's permanent bookmark folders: the server tag of each top folder's
@@ -611,19 +778,32 @@ func lessPosition(a, b *bookmarkNode) bool {
 	return a.id < b.id
 }
 
-func (r *syncReader) readBookmarks(ctx context.Context, key []byte, clientID string, pageN int, now time.Time) (kindPage, error) {
+// subHeading is a sub-folder's heading: its parent's, " / ", and its name,
+// cut to viewMaxHeading bytes.
+func subHeading(path, name string) string {
+	if name == "" {
+		name = unnamedFolder
+	}
+	h := path + " / " + name
+	if len(h) > viewMaxHeading {
+		return keepText([]byte(h), viewMaxHeading)
+	}
+	return h
+}
+
+func (r *syncReader) readBookmarks(ctx context.Context, op rowOpener, pageN int, now time.Time, budget *viewBudget) (kindPage, error) {
 	var page kindPage
 	var nodes []*bookmarkNode
-	over, err := r.eachRow(ctx, clientID, kindBookmarks, viewBookmarkCap, now, func(row syncRow) {
-		inner, ok := kindSpecifics(key, clientID, kindBookmarks, row)
+	over, err := r.eachRow(ctx, op.clientID, kindBookmarks, viewBookmarkCap, shownRows(kindBookmarks, now), func(row syncRow) error {
+		inner, ok := kindSpecifics(op, kindBookmarks, row)
 		if !ok {
 			page.Hidden++
-			return
+			return nil
 		}
 		b, err := decodeBookmark(inner)
 		if err != nil {
 			page.Hidden++
-			return
+			return nil
 		}
 		n := &bookmarkNode{
 			id: row.ID, parentID: row.ParentID, guid: b.GUID, parent: b.ParentGUID,
@@ -636,9 +816,15 @@ func (r *syncReader) readBookmarks(ctx context.Context, key []byte, clientID str
 			}
 		}
 		if row.ServerTag != "" && n.top < 0 {
-			return // the root (google_chrome_bookmarks) and other permanent rows are not shown
+			return nil // the root (google_chrome_bookmarks) and other permanent rows are not shown
+		}
+		// The node, and its id and guid again as map keys.
+		if err := budget.take(viewEntryCost + 2*len(n.id) + len(n.parentID) + 2*len(n.guid) + len(n.parent) +
+			len(n.title) + len(n.url) + len(n.position)); err != nil {
+			return err
 		}
 		nodes = append(nodes, n)
+		return nil
 	})
 	if err != nil {
 		return kindPage{}, err
@@ -686,10 +872,10 @@ func (r *syncReader) readBookmarks(ctx context.Context, key []byte, clientID str
 	var entries []groupedEntry
 	reached := map[*bookmarkNode]bool{}
 	group := 0
-	var walk func(f *bookmarkNode, path string, depth int)
-	walk = func(f *bookmarkNode, path string, depth int) {
+	var walk func(f *bookmarkNode, path string, depth int) error
+	walk = func(f *bookmarkNode, path string, depth int) error {
 		if reached[f] || depth > viewMaxFolderPath {
-			return
+			return nil
 		}
 		reached[f] = true
 		var marks, folders []*bookmarkNode
@@ -704,21 +890,26 @@ func (r *syncReader) readBookmarks(ctx context.Context, key []byte, clientID str
 		sort.SliceStable(folders, func(i, j int) bool { return lessPosition(folders[i], folders[j]) })
 		if len(marks) > 0 {
 			group++
+			// The heading is one string, shared by the folder's entries.
+			if err := budget.take(len(path) + viewEntryCost*len(marks)); err != nil {
+				return err
+			}
 			for _, m := range marks {
 				reached[m] = true
 				entries = append(entries, groupedEntry{group, path, newItem(m.title, m.url, "")})
 			}
 		}
 		for _, sub := range folders {
-			name := sub.title
-			if name == "" {
-				name = unnamedFolder
+			if err := walk(sub, subHeading(path, sub.title), depth+1); err != nil {
+				return err
 			}
-			walk(sub, path+" / "+name, depth+1)
 		}
+		return nil
 	}
 	for _, t := range tops {
-		walk(t, t.title, 0)
+		if err := walk(t, t.title, 0); err != nil {
+			return kindPage{}, err
+		}
 	}
 	var lost []*bookmarkNode
 	for _, n := range nodes {
@@ -728,6 +919,9 @@ func (r *syncReader) readBookmarks(ctx context.Context, key []byte, clientID str
 	}
 	sort.SliceStable(lost, func(i, j int) bool { return lessPosition(lost[i], lost[j]) })
 	group++
+	if err := budget.take(viewEntryCost * len(lost)); err != nil {
+		return kindPage{}, err
+	}
 	for _, m := range lost {
 		entries = append(entries, groupedEntry{group, folderNotFound, newItem(m.title, m.url, "")})
 	}
@@ -750,40 +944,51 @@ type sessionGroup struct {
 	name      string
 	hasHeader bool
 	order     []int32 // the header's windows' tabs, in order
-	mtime     int64   // the header row's Mtime, or the newest tab row's
+	mtime     int64   // the header row's Mtime
 	tabs      map[int32]sessionTab
-	rest      []sessionTab // tab rows in row order, for a group with no header
 }
 
-func (r *syncReader) readTabs(ctx context.Context, key []byte, clientID string, pageN int, now time.Time) (kindPage, error) {
+// readTabs shows each device's open tabs: the tabs its header row lists, in
+// that order. A tab row the header does not list is a closed tab, and a
+// device whose header row is missing, could not be shown or was past the cap
+// shows nothing: its tab rows may be closed tabs Chromium keeps for reuse.
+func (r *syncReader) readTabs(ctx context.Context, op rowOpener, pageN int, now time.Time, budget *viewBudget) (kindPage, error) {
 	var page kindPage
 	sessions := map[string]*sessionGroup{}
-	over, err := r.eachRow(ctx, clientID, kindTabs, viewTabsCap, now, func(row syncRow) {
-		inner, ok := kindSpecifics(key, clientID, kindTabs, row)
+	over, err := r.eachRow(ctx, op.clientID, kindTabs, viewTabsCap, shownRows(kindTabs, now), func(row syncRow) error {
+		inner, ok := kindSpecifics(op, kindTabs, row)
 		if !ok {
 			page.Hidden++
-			return
+			return nil
 		}
 		s, err := decodeSession(inner)
 		if err != nil {
 			page.Hidden++
-			return
+			return nil
 		}
 		g := sessions[s.Tag]
 		if g == nil {
+			if err := budget.take(viewEntryCost + 2*len(s.Tag)); err != nil {
+				return err
+			}
 			g = &sessionGroup{tabs: map[int32]sessionTab{}}
 			sessions[s.Tag] = g
 		}
-		if s.HasHeader {
+		// Rows come newest first: the first header and the first row of a
+		// tab id are the ones kept.
+		if s.HasHeader && !g.hasHeader {
+			if err := budget.take(viewEntryCost + len(s.Header.ClientName) + 4*len(s.Header.Tabs)); err != nil {
+				return err
+			}
 			g.hasHeader, g.name, g.order, g.mtime = true, s.Header.ClientName, s.Header.Tabs, row.Mtime
 		}
-		if s.HasTab {
-			g.tabs[s.Tab.TabID] = s.Tab
-			g.rest = append(g.rest, s.Tab)
-			if !g.hasHeader && row.Mtime > g.mtime {
-				g.mtime = row.Mtime
+		if _, seen := g.tabs[s.Tab.TabID]; s.HasTab && !seen {
+			if err := budget.take(itemCost(s.Tab.Nav.Title, s.Tab.Nav.URL)); err != nil {
+				return err
 			}
+			g.tabs[s.Tab.TabID] = s.Tab
 		}
+		return nil
 	})
 	if err != nil {
 		return kindPage{}, err
@@ -791,14 +996,13 @@ func (r *syncReader) readTabs(ctx context.Context, key []byte, clientID string, 
 	page.Truncated = over
 
 	tags := make([]string, 0, len(sessions))
-	for tag := range sessions {
-		tags = append(tags, tag)
+	for tag, g := range sessions {
+		if g.hasHeader {
+			tags = append(tags, tag)
+		}
 	}
 	sort.Slice(tags, func(i, j int) bool {
 		a, b := sessions[tags[i]], sessions[tags[j]]
-		if a.hasHeader != b.hasHeader {
-			return a.hasHeader
-		}
 		if a.mtime != b.mtime {
 			return a.mtime > b.mtime
 		}
@@ -811,19 +1015,15 @@ func (r *syncReader) readTabs(ctx context.Context, key []byte, clientID string, 
 		if name == "" {
 			name = unnamedDevice
 		}
-		var tabs []sessionTab
-		if g.hasHeader {
-			for _, id := range g.order {
-				if t, ok := g.tabs[id]; ok {
-					tabs = append(tabs, t)
-				}
+		for _, id := range g.order {
+			t, ok := g.tabs[id]
+			if !ok {
+				continue
 			}
-		} else {
-			name = unnamedDevice
-			tabs = g.rest
-		}
-		for _, t := range tabs {
 			if nav, ok := t.current(); ok {
+				if err := budget.take(viewEntryCost); err != nil {
+					return kindPage{}, err
+				}
 				entries = append(entries, groupedEntry{gi, name, newItem(nav.Title, nav.URL, "")})
 			}
 		}
@@ -843,17 +1043,18 @@ func (r *syncReader) readTabs(ctx context.Context, key []byte, clientID string, 
 }
 
 // readKind reads one page of kind k. after is the history and reading list's
-// start; pageN the bookmarks and tabs' page.
-func (r *syncReader) readKind(ctx context.Context, k *viewKind, key []byte, clientID string, after *rowKey, pageN int, now time.Time) (kindPage, error) {
+// start; pageN the bookmarks and tabs' page. Each call has its own budget.
+func (r *syncReader) readKind(ctx context.Context, k *viewKind, op rowOpener, after *rowKey, pageN int, now time.Time) (kindPage, error) {
+	budget := newViewBudget(r.budget)
 	switch k {
 	case kindBookmarks:
-		return r.readBookmarks(ctx, key, clientID, pageN, now)
+		return r.readBookmarks(ctx, op, pageN, now, budget)
 	case kindTabs:
-		return r.readTabs(ctx, key, clientID, pageN, now)
+		return r.readTabs(ctx, op, pageN, now, budget)
 	case kindHistory:
-		return r.readHistory(ctx, key, clientID, after, now)
+		return r.readHistory(ctx, op, after, now, budget)
 	case kindReadingList:
-		return r.readReadingList(ctx, key, clientID, after, now)
+		return r.readReadingList(ctx, op, after, now, budget)
 	}
 	return kindPage{}, fmt.Errorf("no such kind")
 }

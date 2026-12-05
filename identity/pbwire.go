@@ -12,9 +12,43 @@ package main
 import (
 	"encoding/binary"
 	"errors"
+	"unicode/utf8"
 )
 
 var errWire = errors.New("specifics do not parse")
+
+// What a decoder keeps of one row is bounded, whatever the row holds (go-sync
+// takes items up to DynamoDB's 400 KB): a kept string is a copy of at most
+// its cap, so it never pins the row's bytes, and a cut one ends in "…", which
+// makes it longer than its cap (textCut). A bookmark's position, a session
+// header's tab list and a delete directive's visit ids have caps of their own.
+const (
+	viewMaxTitle      = 1024 // a title, folder name or device name, in bytes
+	viewMaxURL        = 8192 // a URL, in bytes; a cut URL is never a link
+	viewMaxGUID       = 128  // a bookmark's guid or parent_guid; a longer one is kept as ""
+	viewMaxPosition   = 256  // a bookmark's custom_compressed_v1, in bytes
+	viewMaxHeaderTabs = 2000 // tab ids kept from one session header
+	viewMaxGlobalIDs  = 4096 // visit ids kept from one history delete directive
+	viewMaxRedirects  = 32   // redirect URLs kept from one history row
+)
+
+const textEllipsis = "…"
+
+// keepText copies at most max bytes of b, cut at a UTF-8 boundary; a cut
+// string ends in "…", so it is longer than max.
+func keepText(b []byte, max int) string {
+	if len(b) <= max {
+		return string(b)
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(b[cut]) {
+		cut--
+	}
+	return string(b[:cut]) + textEllipsis
+}
+
+// textCut reports whether s was cut by keepText with this max.
+func textCut(s string, max int) bool { return len(s) > max }
 
 const (
 	wireVarint  = 0
@@ -106,9 +140,46 @@ func (f wireField) varintField() (uint64, error) {
 	return f.varint, nil
 }
 
-func (f wireField) stringField() (string, error) {
+// textField is a string field as the viewer keeps it: a copy of at most max
+// bytes (keepText).
+func (f wireField) textField(max int) (string, error) {
 	b, err := f.bytesField()
-	return string(b), err
+	if err != nil {
+		return "", err
+	}
+	return keepText(b, max), nil
+}
+
+// guidField is a guid as the viewer keeps it. One over viewMaxGUID is no guid
+// Chromium makes, and is kept as "".
+func (f wireField) guidField() (string, error) {
+	b, err := f.bytesField()
+	if err != nil || len(b) > viewMaxGUID {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// repeatedVarints calls fn for each value of a repeated varint field, packed
+// (one length-delimited field) or not.
+func (f wireField) repeatedVarints(fn func(uint64)) error {
+	if f.typ == wireBytes {
+		p := f.data
+		for len(p) > 0 {
+			v, n, err := readVarint(p)
+			if err != nil {
+				return err
+			}
+			fn(v)
+			p = p[n:]
+		}
+		return nil
+	}
+	v, err := f.varintField()
+	if err == nil {
+		fn(v)
+	}
+	return err
 }
 
 // int32 fields are varints; a negative one is sign-extended to 64 bits.
@@ -175,15 +246,15 @@ func decodeBookmark(b []byte) (bookmarkFields, error) {
 		var err error
 		switch f.num {
 		case 1:
-			out.URL, err = f.stringField()
+			out.URL, err = f.textField(viewMaxURL)
 		case 3:
-			out.LegacyName, err = f.stringField()
+			out.LegacyName, err = f.textField(viewMaxTitle)
 		case 10:
-			out.GUID, err = f.stringField()
+			out.GUID, err = f.guidField()
 		case 11:
-			out.FullTitle, err = f.stringField()
+			out.FullTitle, err = f.textField(viewMaxTitle)
 		case 14:
-			out.ParentGUID, err = f.stringField()
+			out.ParentGUID, err = f.guidField()
 		case 15:
 			out.Type, err = f.varintField()
 			out.HasType = true
@@ -193,7 +264,8 @@ func decodeBookmark(b []byte) (bookmarkFields, error) {
 				err = walkWire(up, func(p wireField) error {
 					if p.num == 4 { // UniquePosition.custom_compressed_v1 (unique_position.proto)
 						d, err := p.bytesField()
-						out.Position = d
+						// A copy, so the row's bytes are not kept alive.
+						out.Position = append([]byte(nil), d[:min(len(d), viewMaxPosition)]...)
 						return err
 					}
 					return nil
@@ -212,6 +284,9 @@ type historyFields struct {
 	HasEntry  bool   // at least one redirect_entries = 3
 	URL       string // the last redirect entry's url = 2
 	Title     string // the last redirect entry's title = 3
+	// URLs is every redirect entry's url (the first viewMaxRedirects), which
+	// a delete directive's URL is matched against.
+	URLs []string
 }
 
 func decodeHistory(b []byte) (historyFields, error) {
@@ -232,15 +307,18 @@ func decodeHistory(b []byte) (historyFields, error) {
 				var err error
 				switch e.num {
 				case 2: // RedirectEntry.url
-					url, err = e.stringField()
+					url, err = e.textField(viewMaxURL)
 				case 3: // RedirectEntry.title
-					title, err = e.stringField()
+					title, err = e.textField(viewMaxTitle)
 				}
 				return err
 			}); err != nil {
 				return err
 			}
 			out.HasEntry, out.URL, out.Title = true, url, title
+			if len(out.URLs) < viewMaxRedirects {
+				out.URLs = append(out.URLs, url)
+			}
 		}
 		return nil
 	})
@@ -263,9 +341,9 @@ func decodeReadingList(b []byte) (readingListFields, error) {
 		var err error
 		switch f.num {
 		case 2:
-			out.Title, err = f.stringField()
+			out.Title, err = f.textField(viewMaxTitle)
 		case 3:
-			out.URL, err = f.stringField()
+			out.URL, err = f.textField(viewMaxURL)
 		case 6:
 			out.Status, err = f.varintField()
 		}
@@ -287,14 +365,15 @@ type sessionFields struct {
 // sessionHeader: window = 2 (SessionWindow), client_name = 3.
 type sessionHeader struct {
 	ClientName string
-	Tabs       []int32 // every window's SessionWindow.tab = 4, in order
+	Tabs       []int32 // every window's SessionWindow.tab = 4, in order; the first viewMaxHeaderTabs
 }
 
-// sessionTab: tab_id = 1, current_navigation_index = 4, navigation = 7.
+// sessionTab: tab_id = 1, current_navigation_index = 4, navigation = 7. Only
+// the navigation the tab shows is kept.
 type sessionTab struct {
-	TabID        int32
-	CurrentIndex int32
-	Navigations  []tabNavigation
+	TabID  int32
+	Nav    tabNavigation
+	HasNav bool
 }
 
 // tabNavigation: virtual_url = 2, title = 4 (TabNavigation).
@@ -309,7 +388,7 @@ func decodeSession(b []byte) (sessionFields, error) {
 		var err error
 		switch f.num {
 		case 1:
-			out.Tag, err = f.stringField()
+			out.Tag, err = f.textField(viewMaxTitle)
 		case 2:
 			var d []byte
 			if d, err = f.bytesField(); err == nil {
@@ -340,24 +419,14 @@ func decodeSessionHeader(b []byte, h *sessionHeader) error {
 				if w.num != 4 { // SessionWindow.tab, repeated int32, packed or not
 					return nil
 				}
-				if w.typ == wireBytes {
-					p := w.data
-					for len(p) > 0 {
-						v, n, err := readVarint(p)
-						if err != nil {
-							return err
-						}
+				return w.repeatedVarints(func(v uint64) {
+					if len(h.Tabs) < viewMaxHeaderTabs {
 						h.Tabs = append(h.Tabs, int32(v))
-						p = p[n:]
 					}
-					return nil
-				}
-				v, err := w.int32Field()
-				h.Tabs = append(h.Tabs, v)
-				return err
+				})
 			})
 		case 3: // SessionHeader.client_name
-			s, err := f.stringField()
+			s, err := f.textField(viewMaxTitle)
 			h.ClientName = s
 			return err
 		}
@@ -365,43 +434,144 @@ func decodeSessionHeader(b []byte, h *sessionHeader) error {
 	})
 }
 
+// decodeSessionTab keeps only the navigation the tab shows:
+// navigation[current_navigation_index], or the last one when the index is out
+// of range. A first pass finds the index and counts the navigations; a second
+// decodes that one navigation, so a tab with many navigations keeps one.
 func decodeSessionTab(b []byte, t *sessionTab) error {
-	return walkWire(b, func(f wireField) error {
+	var current int32
+	navs := 0
+	err := walkWire(b, func(f wireField) error {
 		var err error
 		switch f.num {
 		case 1: // SessionTab.tab_id
 			t.TabID, err = f.int32Field()
 		case 4: // SessionTab.current_navigation_index
-			t.CurrentIndex, err = f.int32Field()
+			current, err = f.int32Field()
 		case 7: // SessionTab.navigation (TabNavigation)
-			var d []byte
-			if d, err = f.bytesField(); err == nil {
-				var n tabNavigation
-				err = walkWire(d, func(nf wireField) error {
-					var err error
-					switch nf.num {
-					case 2: // TabNavigation.virtual_url
-						n.URL, err = nf.stringField()
-					case 4: // TabNavigation.title
-						n.Title, err = nf.stringField()
-					}
-					return err
-				})
-				t.Navigations = append(t.Navigations, n)
-			}
+			_, err = f.bytesField()
+			navs++
 		}
 		return err
 	})
+	if err != nil || navs == 0 {
+		return err
+	}
+	want := navs - 1
+	if current >= 0 && int(current) < navs {
+		want = int(current)
+	}
+	i := -1
+	return walkWire(b, func(f wireField) error {
+		if f.num != 7 {
+			return nil
+		}
+		if i++; i != want {
+			return nil
+		}
+		t.HasNav = true
+		return walkWire(f.data, func(nf wireField) error {
+			var err error
+			switch nf.num {
+			case 2: // TabNavigation.virtual_url
+				t.Nav.URL, err = nf.textField(viewMaxURL)
+			case 4: // TabNavigation.title
+				t.Nav.Title, err = nf.textField(viewMaxTitle)
+			}
+			return err
+		})
+	})
 }
 
-// current is the navigation the tab shows: navigation[current_navigation_index],
-// or the last one when the index is out of range. ok is false with none.
+// current is the navigation the tab shows; ok is false with none.
 func (t sessionTab) current() (tabNavigation, bool) {
-	if len(t.Navigations) == 0 {
-		return tabNavigation{}, false
-	}
-	if t.CurrentIndex >= 0 && int(t.CurrentIndex) < len(t.Navigations) {
-		return t.Navigations[t.CurrentIndex], true
-	}
-	return t.Navigations[len(t.Navigations)-1], true
+	return t.Nav, t.HasNav
+}
+
+// deleteDirective is what the viewer reads of a HistoryDeleteDirectiveSpecifics
+// (history_delete_directive_specifics.proto; EntitySpecifics field 150251),
+// only to leave out of the history page what the account's devices deleted
+// (viewer_read.go, historyDeletes). Nothing of it is shown.
+//
+//	global_id_directive = 1 (GlobalIdDirective): global_id = 1, repeated
+//	  int64, each a visit's time in microseconds since 1601, which is a
+//	  HistorySpecifics' visit_time_windows_epoch_micros
+//	time_range_directive = 2 (TimeRangeDirective): start_time_usec = 1 and
+//	  end_time_usec = 2, microseconds since the Unix epoch, both inclusive
+//	url_directive = 3 (UrlDirective): url = 1, and end_time_usec = 2,
+//	  microseconds since the Unix epoch, inclusive
+type deleteDirective struct {
+	GlobalIDs []int64 // the first viewMaxGlobalIDs
+
+	HasRange             bool  // both ends set: Chromium ignores a range without both
+	RangeStart, RangeEnd int64 // Unix microseconds, inclusive
+
+	HasURL    bool
+	URL       string
+	URLHasEnd bool
+	URLEnd    int64 // Unix microseconds, inclusive
+}
+
+func decodeDeleteDirective(b []byte) (deleteDirective, error) {
+	var out deleteDirective
+	err := walkWire(b, func(f wireField) error {
+		switch f.num {
+		case 1: // HistoryDeleteDirectiveSpecifics.global_id_directive
+			d, err := f.bytesField()
+			if err != nil {
+				return err
+			}
+			return walkWire(d, func(g wireField) error {
+				if g.num != 1 { // GlobalIdDirective.global_id, packed or not
+					return nil
+				}
+				return g.repeatedVarints(func(v uint64) {
+					if len(out.GlobalIDs) < viewMaxGlobalIDs {
+						out.GlobalIDs = append(out.GlobalIDs, int64(v))
+					}
+				})
+			})
+		case 2: // HistoryDeleteDirectiveSpecifics.time_range_directive
+			d, err := f.bytesField()
+			if err != nil {
+				return err
+			}
+			var hasStart, hasEnd bool
+			err = walkWire(d, func(r wireField) error {
+				var v uint64
+				var err error
+				switch r.num {
+				case 1: // TimeRangeDirective.start_time_usec
+					v, err = r.varintField()
+					out.RangeStart, hasStart = int64(v), true
+				case 2: // TimeRangeDirective.end_time_usec
+					v, err = r.varintField()
+					out.RangeEnd, hasEnd = int64(v), true
+				}
+				return err
+			})
+			out.HasRange = hasStart && hasEnd
+			return err
+		case 3: // HistoryDeleteDirectiveSpecifics.url_directive
+			d, err := f.bytesField()
+			if err != nil {
+				return err
+			}
+			return walkWire(d, func(u wireField) error {
+				var v uint64
+				var err error
+				switch u.num {
+				case 1: // UrlDirective.url
+					out.URL, err = u.textField(viewMaxURL)
+					out.HasURL = true
+				case 2: // UrlDirective.end_time_usec
+					v, err = u.varintField()
+					out.URLEnd, out.URLHasEnd = int64(v), true
+				}
+				return err
+			})
+		}
+		return nil
+	})
+	return out, err
 }

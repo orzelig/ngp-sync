@@ -593,8 +593,8 @@ func TestVaultGetNeverCreates(t *testing.T) {
 	v := mustReady(t, c)
 	id := syncClientID("viewer")
 	before := readFile(t, c.Path)
-	k, found, err := v.Get(id)
-	if err != nil || found || k != nil {
+	k, sealed, found, err := v.Get(id)
+	if err != nil || found || sealed || k != nil {
 		t.Fatalf("Get with no entry: %v %v %v", k != nil, found, err)
 	}
 	if !bytes.Equal(before, readFile(t, c.Path)) {
@@ -607,13 +607,20 @@ func TestVaultGetNeverCreates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, found, err := v.Get(id)
-	if err != nil || !found || !bytes.Equal(got, want) {
-		t.Fatalf("Get of an existing entry: %v %v", found, err)
+	got, sealed, found, err := v.Get(id)
+	if err != nil || !found || sealed || !bytes.Equal(got, want) {
+		t.Fatalf("Get of an existing entry: %v %v %v", found, sealed, err)
+	}
+	// The entry's sealed mark comes back with its key.
+	if err := v.markSealed(id); err != nil {
+		t.Fatal(err)
+	}
+	if got, sealed, found, err := v.Get(id); err != nil || !found || !sealed || !bytes.Equal(got, want) {
+		t.Fatalf("Get of a sealed entry: %v %v %v", found, sealed, err)
 	}
 
 	off := openVault(vaultConfig{Path: filepath.Join(t.TempDir(), vaultFileName)})
-	if _, _, err := off.Get(id); !errors.Is(err, errVaultOff) {
+	if _, _, _, err := off.Get(id); !errors.Is(err, errVaultOff) {
 		t.Fatalf("Get with the vault off: %v", err)
 	}
 	broken := mustReady(t, c)
@@ -622,7 +629,7 @@ func TestVaultGetNeverCreates(t *testing.T) {
 	e.Wrapped = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 60))
 	broken.file.Keys[id] = e
 	broken.mu.Unlock()
-	if _, _, err := broken.Get(id); !errors.Is(err, errEntryBroken) {
+	if _, _, _, err := broken.Get(id); !errors.Is(err, errEntryBroken) {
 		t.Fatalf("Get of an entry that does not open: %v", err)
 	}
 }

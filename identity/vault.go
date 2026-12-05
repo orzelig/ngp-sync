@@ -508,16 +508,18 @@ func (v *Vault) getOrCreate(clientID string, mayCreate bool) ([]byte, bool, erro
 // when it has none. It never creates an entry and never saves the file: the
 // web viewer (viewer.go, ADR 0013) reads with it, and a key made there would
 // make seal-idle skip the account for good (ADR 0012). The vault off, or an
-// entry that does not open, is an error. The caller zeroes the key.
-func (v *Vault) Get(clientID string) (key []byte, found bool, err error) {
-	dk, _, err := v.getOrCreate(clientID, false)
+// entry that does not open, is an error. sealed is whether the entry is
+// marked sealed: then every row of the account carries the magic, and one
+// without it is not read as it is (ADR 0012). The caller zeroes the key.
+func (v *Vault) Get(clientID string) (key []byte, sealed, found bool, err error) {
+	dk, sealed, err := v.getOrCreate(clientID, false)
 	if errors.Is(err, errNoEntry) {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
-	return dk, true, nil
+	return dk, sealed, true, nil
 }
 
 // create makes clientID's data key when it has no entry. It never opens an

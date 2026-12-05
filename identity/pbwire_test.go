@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // A test-only protobuf writer, to build fixtures field by field. Each fixture
@@ -90,7 +92,8 @@ func TestWireDecoders(t *testing.T) {
 	}
 
 	h, err := decodeHistory(historyFixture)
-	if err != nil || h != (historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last"}) {
+	if err != nil || !reflect.DeepEqual(h, historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last",
+		URLs: []string{"https://first.example/", "https://last.example/"}}) {
 		t.Fatalf("history: %+v %v", h, err)
 	}
 
@@ -105,19 +108,33 @@ func TestWireDecoders(t *testing.T) {
 		t.Fatalf("session header: %+v %v", s, err)
 	}
 	s, err = decodeSession(sessionTabFixture)
-	if err != nil || !s.HasTab || s.Tab.TabID != 6 || s.Tab.CurrentIndex != 1 || len(s.Tab.Navigations) != 2 {
+	if err != nil || !s.HasTab || s.Tab.TabID != 6 {
 		t.Fatalf("session tab: %+v %v", s, err)
 	}
 	if nav, ok := s.Tab.current(); !ok || nav.Title != "Two" || nav.URL != "https://two.example/" {
 		t.Fatalf("current navigation: %+v", nav)
 	}
-	s.Tab.CurrentIndex = 9
-	if nav, _ := s.Tab.current(); nav.Title != "Two" {
+	tabAt := func(index uint64) sessionTab {
+		s, err := decodeSession(cat(pbStr(1, "s"), pbMsg(3, pbVar(1, 6), pbVar(4, index),
+			pbMsg(7, pbStr(2, "https://one.example/"), pbStr(4, "One")),
+			pbMsg(7, pbStr(2, "https://two.example/"), pbStr(4, "Two")),
+			pbMsg(7, pbStr(2, "https://three.example/"), pbStr(4, "Three")))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Tab
+	}
+	if nav, _ := tabAt(0).current(); nav.Title != "One" {
+		t.Fatal("index 0 is not the first navigation")
+	}
+	if nav, _ := tabAt(9).current(); nav.Title != "Three" {
 		t.Fatal("an index out of range is not the last navigation")
 	}
-	s.Tab.CurrentIndex = -1
-	if nav, _ := s.Tab.current(); nav.Title != "Two" {
+	if nav, _ := tabAt(uint64(1<<64 - 1)).current(); nav.Title != "Three" { // -1 as an int32 varint
 		t.Fatal("a negative index is not the last navigation")
+	}
+	if s, _ := decodeSession(cat(pbStr(1, "s"), pbMsg(3, pbVar(1, 6)))); s.Tab.HasNav {
+		t.Fatal("a tab with no navigation has one")
 	}
 
 	// entity_specifics.proto: bookmark 32904, encrypted 1. The shared seal
@@ -184,5 +201,83 @@ func TestGoModHasNoRequirements(t *testing.T) {
 		if strings.HasPrefix(strings.TrimSpace(line), "require") {
 			t.Fatalf("go.mod has a requirement: %q", line)
 		}
+	}
+}
+
+// P: what a decoder keeps is bounded and copied: strings are cut to their
+// cap at a character boundary, a position is a copy that does not keep the
+// row's bytes, a tab keeps one navigation, and a header's tab list and a
+// directive's visit ids are capped.
+func TestWireKeepsBounded(t *testing.T) {
+	if s := keepText([]byte("abc"), 3); s != "abc" || textCut(s, 3) {
+		t.Fatalf("short text: %q", s)
+	}
+	s := keepText([]byte(strings.Repeat("é", 10)), 5) // two bytes each: cut at 4
+	if s != "éé"+textEllipsis || !textCut(s, 5) || !utf8.ValidString(s) {
+		t.Fatalf("cut text: %q", s)
+	}
+
+	in := cat(pbStr(11, strings.Repeat("T", 3*viewMaxTitle)), pbStr(1, "https://x.example/"+strings.Repeat("u", viewMaxURL)),
+		pbStr(10, strings.Repeat("g", viewMaxGUID+1)), pbMsg(16, pbBytes(4, bytes.Repeat([]byte{7}, 2*viewMaxPosition))))
+	b, err := decodeBookmark(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !textCut(b.FullTitle, viewMaxTitle) || len(b.FullTitle) > viewMaxTitle+len(textEllipsis) ||
+		!textCut(b.URL, viewMaxURL) || b.GUID != "" || len(b.Position) != viewMaxPosition {
+		t.Fatalf("bookmark: title %d, url %d, guid %q, position %d", len(b.FullTitle), len(b.URL), b.GUID, len(b.Position))
+	}
+	b, _ = decodeBookmark(bookmarkFixture)
+	fixture := bytes.Clone(bookmarkFixture)
+	b2, _ := decodeBookmark(fixture)
+	clear(fixture)
+	if !bytes.Equal(b.Position, b2.Position) {
+		t.Fatal("the position is a slice of the row's bytes")
+	}
+
+	navs := [][]byte{pbVar(1, 3), pbVar(4, 5000)}
+	for i := range 10000 {
+		navs = append(navs, pbMsg(7, pbStr(2, fmt.Sprintf("https://n%d.example/", i)), pbStr(4, fmt.Sprintf("N%d", i))))
+	}
+	sess, err := decodeSession(cat(pbStr(1, "s"), pbMsg(3, navs...)))
+	if nav, ok := sess.Tab.current(); err != nil || !ok || nav.Title != "N5000" {
+		t.Fatalf("tab of 10,000 navigations: %+v %v", nav, err)
+	}
+
+	packed := make([]byte, 0, 3*viewMaxHeaderTabs)
+	for i := range 3 * viewMaxHeaderTabs {
+		packed = binary.AppendUvarint(packed, uint64(i))
+	}
+	sess, err = decodeSession(cat(pbStr(1, "s"), pbMsg(2, pbMsg(2, pbBytes(4, packed)), pbMsg(2, pbVar(4, 1)))))
+	if err != nil || len(sess.Header.Tabs) != viewMaxHeaderTabs {
+		t.Fatalf("header tabs: %d %v", len(sess.Header.Tabs), err)
+	}
+
+	ids := make([]byte, 0, 2*viewMaxGlobalIDs)
+	for i := range 2 * viewMaxGlobalIDs {
+		ids = binary.AppendUvarint(ids, uint64(i+1))
+	}
+	d, err := decodeDeleteDirective(pbMsg(1, pbBytes(1, ids)))
+	if err != nil || len(d.GlobalIDs) != viewMaxGlobalIDs {
+		t.Fatalf("directive ids: %d %v", len(d.GlobalIDs), err)
+	}
+}
+
+// P: history_delete_directive_specifics.proto, each directive kind.
+func TestWireDeleteDirective(t *testing.T) {
+	d, err := decodeDeleteDirective(cat(
+		pbMsg(1, pbVar(1, 11), pbBytes(1, []byte{12, 13}), pbVar(2, 1), pbVar(3, 2)),
+		pbMsg(2, pbVar(1, 100), pbVar(2, 200)),
+		pbMsg(3, pbStr(1, "https://u.example/"), pbVar(2, 300)),
+	))
+	if err != nil || !reflect.DeepEqual(d.GlobalIDs, []int64{11, 12, 13}) || !d.HasRange || d.RangeStart != 100 || d.RangeEnd != 200 ||
+		!d.HasURL || d.URL != "https://u.example/" || !d.URLHasEnd || d.URLEnd != 300 {
+		t.Fatalf("directive: %+v %v", d, err)
+	}
+	if d, _ := decodeDeleteDirective(pbMsg(2, pbVar(2, 200))); d.HasRange {
+		t.Fatal("a range with one end")
+	}
+	if _, err := decodeDeleteDirective(pbMsg(2, pbStr(1, "x"))); err == nil {
+		t.Fatal("a start time that is not a varint parsed")
 	}
 }
