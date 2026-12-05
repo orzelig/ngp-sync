@@ -10,7 +10,9 @@ before changing it, and what Or has to look at before it merges.
 | `identity/` | The identity service (Go, `ngp.one/identity`): sign-in with X, the account page at id.ngp.one, device linking, and the settings-reset telemetry endpoint |
 | `gosync/` | Brave's go-sync, built from its image with `0001-ngp-jwt-auth.patch` applied: the sync server |
 | `gosync/0002-ngp-account-delete.patch` | Account deletion, applied after `0001`: the admin endpoint on `:8296`, the 90-day deletion marker and the old-token check (ADR 0008). A go-sync change is a new numbered patch in new files; an earlier patch is not edited. Its tests: `docker compose --profile test run --rm gosync-test` |
-| `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, then delete the record (ADR 0008, `docs/runbooks/account-deletion.md`) |
+| `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, destroy the account's vault entry, then delete the record (ADR 0008, ADR 0010, `docs/runbooks/account-deletion.md`) |
+| `identity/vault.go` | The key vault: one data key per account in `vault.json` beside `DATA_FILE`, wrapped by `VAULT_MASTER_KEY`; readiness, rotation, create, mark sealed, destroy (ADR 0010, ADR 0015, `docs/runbooks/key-vault.md`) |
+| `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`:8302`, compose network only): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
 | `site/` | ngp.one, static HTML served by Caddy; the download page reads its link and version from the served update manifest (ADR 0003) |
 | `site/tokens.css` | The design-token source: NGP's design3 colours, glass layers, type sizes and font stack as `--ngp-*` custom properties, in one `:root` rule and nothing else (ADR 0004) |
 | `site/update/` | The browser's signed update manifest: now only the seed for an empty `/var/lib/ngp-update` on the VM, which is what ngp.one serves. Never edited by hand |
@@ -81,6 +83,19 @@ It does not cover gosync, which needs DynamoDB and Redis:
   fails if `docker-compose.yml` publishes 8296 or the Caddyfile names it. Never
   use `ClearServerData` or `DisableSyncChain` to delete an account: they
   disable its fixed ClientID for good.
+- **`VAULT_MASTER_KEY` is identity's only, and port 8302 is never published
+  or proxied** (ADR 0010, ADR 0015). The master key is never in go-sync's
+  environment, never committed, and differs from every other secret; a test
+  fails if the `gosync` service names it, or if compose publishes 8302 or the
+  Caddyfile names it. `/vault/create` and the operator form of `/vault/sealed`
+  take `SYNC_ADMIN_SECRET`, never `VAULT_INTERNAL_SECRET`, and nothing ever
+  returns an existing key except a valid sign-in's `/vault/unwrap`. A bad
+  vault configuration turns the vault off and leaves identity up. The vault's
+  lock comes last (`a.mu`, the store's lock, the vault's) and is held across no
+  other lock and no HTTP call. Every access token carries `dev`:
+  `mintAccessToken` refuses an empty one, so never add a path that mints
+  without it. The server holds the keys and can read synced data; no text may
+  say otherwise.
 - **A session or access token counts only for the account that exists now**
   (`currentAccount`, `identity/session.go`, ADR 0008): a user record, and
   issued no earlier than its `CreatedAt`, in whole seconds. Read a session only
@@ -124,6 +139,7 @@ what that pull request is subject to.
 - `identity/jwt.go` @orzelig (the tokens sync trusts)
 - `identity/dynamo.go` @orzelig (reads and deletes sync data)
 - `identity/admin*` @orzelig (admin endpoints)
+- `identity/vault*.go` @orzelig (the key vault and its routes)
 - `identity/Dockerfile` @orzelig
 - `Makefile` @orzelig (what ci checks)
 - `.github/` @orzelig

@@ -489,6 +489,53 @@ func (s *Store) DropIdleWebSignIns(now time.Time) (int, error) {
 	return len(taken), nil
 }
 
+// errDeviceGone is the answer to a sign-in whose device (the token's dev
+// claim) is not, or is no longer, one of the account's refresh tokens.
+var errDeviceGone = errors.New("device removed")
+
+// errNoUser is the answer to a ClientID that no user record has.
+var errNoUser = errors.New("no user record has that client id")
+
+// WithSignIn runs fn under the store lock, only when an access token for xid
+// issued at iat (unix seconds) belongs to the account that exists now
+// (currentAccount's rule) with no deletion in progress, and, when dev is not
+// "", dev is one of the account's devices. Otherwise it returns errAccountGone
+// or errDeviceGone without calling fn. The vault's unwrap runs its own checks
+// and its get-or-create inside fn, so a delete cannot begin between the check
+// and the create (BeginDelete takes this lock). fn may take the vault's lock,
+// which comes after this one, and nothing else.
+func (s *Store) WithSignIn(xid string, iat int64, dev string, fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.Data.Users[xid]
+	if !ok || s.deleting[xid] > 0 || iat < u.CreatedAt.Unix() {
+		return errAccountGone
+	}
+	if dev != "" {
+		if rt, ok := s.Data.RefreshTokens[dev]; !ok || rt.XID != xid {
+			return errDeviceGone
+		}
+	}
+	return fn()
+}
+
+// WithClientID runs fn under the store lock with the X id whose sync ClientID
+// is clientID, or returns errNoUser when no user record has it or its deletion
+// is in progress. fn may take the vault's lock and nothing else.
+func (s *Store) WithClientID(clientID string, fn func(xid string) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for xid := range s.Data.Users {
+		if syncClientID(xid) == clientID {
+			if s.deleting[xid] > 0 {
+				return errNoUser
+			}
+			return fn(xid)
+		}
+	}
+	return errNoUser
+}
+
 func hashToken(tok string) string {
 	h := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(h[:])
