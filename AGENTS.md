@@ -47,8 +47,19 @@ and no `transition`, `animation`, `@keyframes` or `prefers-color-scheme`
 and checks the text tokens' contrast.
 
 `make ci` is what CI runs, and it must be green before a pull request opens.
-It does not cover gosync, which needs DynamoDB and Redis:
-`docker compose up gosync` runs it with them, on a machine with Docker.
+`make ci` does not cover gosync; `.github/workflows/gosync.yml` does, in
+GitHub Actions, when `gosync/`, `docker-compose.yml` or the workflow changes
+(ADR 0017). `gosync patches` applies every `gosync/NNNN-*.patch` at the
+Dockerfile's `ARG GO_SYNC_REF` (which compose's defaults must equal, and whose
+list must match the patches the Dockerfile applies) and runs `go vet`;
+`gosync tests` runs the compose test profile with throwaway secrets. Locally it
+is still `docker compose --profile test run --rm gosync-test`, on a machine
+with Docker. The crew's computers have none, so a crew pull request to
+`gosync/` first learns the result from these checks. Neither check is the
+merge line's `ci`, and neither can be made a required check while the workflow
+filters by path: a pull request that does not touch those paths would wait for
+it forever. A new `${VAR:?}` in `docker-compose.yml` needs a throwaway value in
+the `gosync tests` job.
 
 ## Writing changes
 

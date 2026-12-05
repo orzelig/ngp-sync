@@ -1,0 +1,187 @@
+name: gosync
+
+# go-sync's patches, checked in GitHub Actions (ADR 0017). `make ci` and the
+# `ci` job in ci.yml do not cover them: the crew's computers and `openadlc-ci`
+# have no Docker. Locally it is still
+#   docker compose --profile test run --rm gosync-test
+#
+# - `gosync patches` clones brave/go-sync at gosync/Dockerfile's
+#   `ARG GO_SYNC_REF`, applies every gosync/NNNN-*.patch in order, as the
+#   Dockerfile does, and runs `go vet ./...` in the patched tree. No Docker.
+# - `gosync tests` runs the compose test profile.
+#
+# Both are additional checks, never the merge line's `ci`, and neither can be
+# made a required check while this workflow filters by path: a pull request
+# that touches none of these paths would wait for it forever.
+
+on:
+  pull_request:
+    paths:
+      - 'gosync/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/gosync.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'gosync/**'
+      - 'docker-compose.yml'
+      - '.github/workflows/gosync.yml'
+  workflow_dispatch:
+    inputs:
+      go_sync_ref:
+        description: 'brave/go-sync ref to check (empty: the ARG GO_SYNC_REF in gosync/Dockerfile)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gosync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  patches:
+    name: gosync patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: the ref
+        env:
+          INPUT_REF: ${{ inputs.go_sync_ref }}
+        run: |
+          lines=$(grep -E '^ARG GO_SYNC_REF=' gosync/Dockerfile || true)
+          count=$(printf '%s' "$lines" | grep -c . || true)
+          if [ "$count" != 1 ]; then
+            echo "::error file=gosync/Dockerfile::expected exactly one 'ARG GO_SYNC_REF=' line, found $count"
+            exit 1
+          fi
+          dockerfile_ref=${lines#ARG GO_SYNC_REF=}
+          if [ -z "$dockerfile_ref" ]; then
+            echo "::error file=gosync/Dockerfile::'ARG GO_SYNC_REF=' has no value"
+            exit 1
+          fi
+          # Compose's defaults must name the Dockerfile's ref, or the two jobs
+          # test different trees.
+          for compose_ref in $(grep -oE '\$\{GO_SYNC_REF:-[^}]*\}' docker-compose.yml | sed -E 's/^\$\{GO_SYNC_REF:-(.*)\}$/\1/'); do
+            if [ "$compose_ref" != "$dockerfile_ref" ]; then
+              echo "::error file=docker-compose.yml::GO_SYNC_REF default '$compose_ref' differs from gosync/Dockerfile's '$dockerfile_ref'"
+              exit 1
+            fi
+          done
+          if [ -n "$INPUT_REF" ]; then
+            if ! [[ $INPUT_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+              echo "::error::go_sync_ref is not a plain ref name"
+              exit 1
+            fi
+            ref=$INPUT_REF
+            echo "GO_SYNC_REF: $ref (the dispatch input; gosync/Dockerfile has $dockerfile_ref)"
+          else
+            ref=$dockerfile_ref
+            echo "GO_SYNC_REF: $ref (gosync/Dockerfile's ARG)"
+          fi
+          echo "GO_SYNC_REF=$ref" >> "$GITHUB_ENV"
+
+      - name: the patch list
+        run: |
+          on_disk=$(cd gosync && ls -1 | grep -E '^[0-9]{4}-.*\.patch$' | LC_ALL=C sort || true)
+          if [ -z "$on_disk" ]; then
+            echo "::error::no gosync/NNNN-*.patch files"
+            exit 1
+          fi
+          in_dockerfile=$(grep -E '^[[:space:]]*RUN .*git apply' gosync/Dockerfile | grep -oE '[0-9]{4}-[A-Za-z0-9._-]*\.patch' || true)
+          if [ "$on_disk" != "$in_dockerfile" ]; then
+            echo "::error file=gosync/Dockerfile::the patches in gosync/ differ, in names or order, from the ones gosync/Dockerfile applies"
+            echo "in gosync/:"; printf '  %s\n' $on_disk
+            echo "applied by gosync/Dockerfile:"; printf '  %s\n' $in_dockerfile
+            exit 1
+          fi
+          echo "patches, in order:"; printf '  %s\n' $on_disk
+          {
+            echo 'GOSYNC_PATCHES<<EOF'
+            echo "$on_disk"
+            echo 'EOF'
+          } >> "$GITHUB_ENV"
+
+      # make setup keeps a Go already on the PATH, and the runner has one, so
+      # GOTOOLCHAIN makes it fetch the Makefile's GO_VERSION (the image's
+      # golang:1.27) for the vet below.
+      - name: go
+        run: |
+          make setup
+          if ! command -v go >/dev/null 2>&1; then
+            ls -d "$HOME"/.cache/ngp-go/go*/bin >> "$GITHUB_PATH"
+          fi
+          go_version=$(sed -n 's/^GO_VERSION := *//p' Makefile)
+          if [ -z "$go_version" ]; then
+            echo "::error file=Makefile::no GO_VERSION"
+            exit 1
+          fi
+          echo "GOTOOLCHAIN=go$go_version" >> "$GITHUB_ENV"
+
+      - name: clone brave/go-sync
+        run: |
+          git clone https://github.com/brave/go-sync.git "$RUNNER_TEMP/go-sync"
+          cd "$RUNNER_TEMP/go-sync"
+          git checkout --detach "$GO_SYNC_REF"
+          echo "go-sync at $(git rev-parse HEAD)"
+
+      - name: apply the patches
+        run: |
+          cd "$RUNNER_TEMP/go-sync"
+          for patch in $GOSYNC_PATCHES; do
+            if ! git apply --check "$GITHUB_WORKSPACE/gosync/$patch"; then
+              echo "::error file=gosync/$patch::$patch does not apply at $GO_SYNC_REF"
+              exit 1
+            fi
+            git apply --index "$GITHUB_WORKSPACE/gosync/$patch"
+            echo "applied $patch"
+          done
+
+      - name: go vet
+        run: |
+          cd "$RUNNER_TEMP/go-sync"
+          go version
+          go vet ./...
+          echo "go vet: no findings"
+
+  tests:
+    name: gosync tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Throwaway values, none of them a real secret. Compose evaluates every
+      # ${VAR:?} in docker-compose.yml whatever the profile, and no service the
+      # test profile starts reads these. A new ${VAR:?} in docker-compose.yml
+      # needs a line here.
+      SYNC_JWT_SECRET: ci-throwaway-not-a-secret-jwt-0000000000
+      SYNC_ADMIN_SECRET: ci-throwaway-not-a-secret-admin-00000000
+      VAULT_INTERNAL_SECRET: ci-throwaway-not-a-secret-vault-00000000
+      VAULT_MASTER_KEY: '1:0000000000000000000000000000000000000000000000000000000000000000'
+      # Empty unless a manual run gives one; compose's ${GO_SYNC_REF:-…}
+      # treats empty as unset and uses its own default.
+      GO_SYNC_REF: ${{ inputs.go_sync_ref }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: the ref
+        run: |
+          if [ -n "$GO_SYNC_REF" ] && ! [[ $GO_SYNC_REF =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::go_sync_ref is not a plain ref name"
+            exit 1
+          fi
+          echo "GO_SYNC_REF: ${GO_SYNC_REF:-the compose default}"
+
+      - name: go test
+        run: docker compose --profile test run --rm gosync-test
+
+      - name: tear down
+        if: always()
+        run: docker compose --profile test down --volumes --remove-orphans
