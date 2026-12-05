@@ -6,12 +6,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +31,13 @@ var (
 	testVaultAdmin = strings.Repeat("d8", 20)
 )
 
-func noSealedRows(context.Context, string) (bool, error) { return false, nil }
+func noSealedRows(context.Context, string, json.RawMessage) (bool, json.RawMessage, error) {
+	return false, nil, nil
+}
+
+func sealedRowFound(_ context.Context, _ string, from json.RawMessage) (bool, json.RawMessage, error) {
+	return true, from, nil
+}
 
 // testVaultConfig is a ready configuration with its file in dir.
 func testVaultConfig(dir string) vaultConfig {
@@ -556,11 +565,11 @@ func TestProbeSealedRows(t *testing.T) {
 	d := &dynamoClient{endpoint: srv.URL, host: strings.TrimPrefix(srv.URL, "http://"), region: "us-west-2",
 		accessKey: "k", secretKey: "s", table: "t", http: srv.Client()}
 
-	found, err := probeSealedRows(context.Background(), d, "c")
+	found, _, err := probeSealedRows(context.Background(), d, "c", nil)
 	if err != nil || !found {
 		t.Fatalf("found %v, %v; want a sealed row on the second page", found, err)
 	}
-	if len(bodies) != 2 || bodies[1]["ExclusiveStartKey"] == nil {
+	if len(bodies) != 2 || bodies[0]["ExclusiveStartKey"] != nil || bodies[1]["ExclusiveStartKey"] == nil {
 		t.Fatalf("did not follow LastEvaluatedKey: %v", bodies)
 	}
 	b := bodies[0]
@@ -571,18 +580,358 @@ func TestProbeSealedRows(t *testing.T) {
 		t.Errorf("query: %v", b)
 	}
 
-	if found, err := probeSealedRows(context.Background(), d, "c"); err != nil || found {
-		t.Errorf("no sealed rows: %v %v", found, err)
+	if found, reached, err := probeSealedRows(context.Background(), d, "c", nil); err != nil || found || reached != nil {
+		t.Errorf("no sealed rows: %v %s %v", found, reached, err)
 	}
+	from := json.RawMessage(`{"ClientID":{"S":"c"},"ID":{"S":"100"}}`)
 	mu.Lock()
 	status = http.StatusInternalServerError
 	mu.Unlock()
-	if _, err := probeSealedRows(context.Background(), d, "c"); err == nil {
-		t.Error("a failed query is not an error")
+	if _, reached, err := probeSealedRows(context.Background(), d, "c", from); err == nil || string(reached) != string(from) {
+		t.Errorf("a failed query: %s %v; want an error and the cursor unchanged", reached, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := probeSealedRows(ctx, d, "c"); err == nil {
-		t.Error("a probe past its deadline is not an error")
+	if _, reached, err := probeSealedRows(ctx, d, "c", from); !errors.Is(err, errProbeOutOfTime) || string(reached) != string(from) {
+		t.Errorf("a probe past its deadline: %s %v", reached, err)
+	}
+}
+
+// fakeTable is one partition of pages in a fake DynamoDB. Page n (from 1)
+// answers to an ExclusiveStartKey whose ID is "row-<n-1>", and carries
+// LastEvaluatedKey "row-<n>" unless it is the last. A page in holdOnce does
+// not answer the first time it is asked for, until the test ends.
+type fakeTable struct {
+	pages    int
+	sealedOn int // the page with a sealed row; 0 for none
+	holdOnce map[int]bool
+
+	mu      sync.Mutex
+	starts  []string // each Query's ExclusiveStartKey ID, "" for none
+	asked   map[int]int
+	release chan struct{}
+	srv     *httptest.Server
+}
+
+func newFakeTable(t *testing.T, pages, sealedOn int, holdOnce ...int) *fakeTable {
+	t.Helper()
+	f := &fakeTable{pages: pages, sealedOn: sealedOn, holdOnce: map[int]bool{}, asked: map[int]int{}, release: make(chan struct{})}
+	for _, p := range holdOnce {
+		f.holdOnce[p] = true
+	}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	t.Cleanup(func() { close(f.release) }) // runs first: lets held pages go so Close returns
+	return f
+}
+
+func (f *fakeTable) serve(w http.ResponseWriter, r *http.Request) {
+	var m struct {
+		ExclusiveStartKey struct {
+			ID struct{ S string }
+		}
+	}
+	b, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(b, &m)
+	start := m.ExclusiveStartKey.ID.S
+	page := 1
+	if start != "" {
+		n, _ := strconv.Atoi(strings.TrimPrefix(start, "row-"))
+		page = n + 1
+	}
+	f.mu.Lock()
+	f.starts = append(f.starts, start)
+	f.asked[page]++
+	hold := f.holdOnce[page] && f.asked[page] == 1
+	f.mu.Unlock()
+	if hold {
+		select {
+		case <-f.release:
+		case <-r.Context().Done():
+		}
+		return
+	}
+	out := map[string]any{"Items": []any{}}
+	if page == f.sealedOn {
+		out["Items"] = []any{map[string]any{"ID": map[string]string{"S": "sealed"}}}
+	}
+	if page < f.pages {
+		out["LastEvaluatedKey"] = map[string]any{"ClientID": map[string]string{"S": "c"}, "ID": map[string]string{"S": "row-" + strconv.Itoa(page)}}
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (f *fakeTable) client() *dynamoClient {
+	return &dynamoClient{endpoint: f.srv.URL, host: strings.TrimPrefix(f.srv.URL, "http://"), region: "us-west-2",
+		accessKey: "k", secretKey: "s", table: "t", http: f.srv.Client()}
+}
+
+// queries returns each Query's ExclusiveStartKey ID since the last call.
+func (f *fakeTable) queries() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.starts
+	f.starts = nil
+	return s
+}
+
+func (f *fakeTable) probe() probeFunc {
+	d := f.client()
+	return func(ctx context.Context, clientID string, from json.RawMessage) (bool, json.RawMessage, error) {
+		return probeSealedRows(ctx, d, clientID, from)
+	}
+}
+
+// An attempt out of time returns at its deadline though a Query is still in
+// flight, with the last page it read in full; the next starts after it and
+// asks for none of the pages before.
+func TestProbeSealedRowsResumes(t *testing.T) {
+	f := newFakeTable(t, 5, 0, 3)
+	d := f.client()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	found, reached, err := probeSealedRows(ctx, d, "c", nil)
+	if took := time.Since(began); took > 2*time.Second {
+		t.Errorf("the probe returned %v after it began, long past its deadline", took)
+	}
+	if !errors.Is(err, errProbeOutOfTime) || found {
+		t.Fatalf("found %v, err %v; want out of time", found, err)
+	}
+	var k struct{ ID struct{ S string } }
+	if json.Unmarshal(reached, &k) != nil || k.ID.S != "row-2" {
+		t.Fatalf("reached %s; want page 2's LastEvaluatedKey", reached)
+	}
+	if q := f.queries(); strings.Join(q, ",") != ",row-1,row-2" {
+		t.Errorf("first attempt asked for %q", q)
+	}
+
+	found, reached, err = probeSealedRows(context.Background(), d, "c", reached)
+	if err != nil || found || reached != nil {
+		t.Fatalf("resumed attempt: %v %s %v; want a clean end", found, reached, err)
+	}
+	if q := f.queries(); strings.Join(q, ",") != "row-2,row-3,row-4" {
+		t.Errorf("the resumed attempt asked for %q; want it to start after page 2", q)
+	}
+}
+
+// probeStep is a fake probe the test answers call by call.
+type probeStep struct{ calls chan probeCall }
+
+type probeCall struct {
+	from  json.RawMessage
+	reply chan probeResult
+}
+
+type probeResult struct {
+	found   bool
+	reached json.RawMessage
+	err     error
+}
+
+func (p *probeStep) fn(_ context.Context, _ string, from json.RawMessage) (bool, json.RawMessage, error) {
+	c := probeCall{from: from, reply: make(chan probeResult)}
+	p.calls <- c
+	r := <-c.reply
+	return r.found, r.reached, r.err
+}
+
+// begin starts one probeSealed and returns its call and a channel closed
+// when it has returned.
+func (p *probeStep) begin(v *Vault, clientID string) (probeCall, chan struct{}) {
+	done := make(chan struct{})
+	go func() {
+		_, _ = v.probeSealed(context.Background(), clientID)
+		close(done)
+	}()
+	return <-p.calls, done
+}
+
+// run is one whole attempt: it checks where it started and answers res.
+func (p *probeStep) run(t *testing.T, v *Vault, clientID, wantFrom string, res probeResult) {
+	t.Helper()
+	c, done := p.begin(v, clientID)
+	if string(c.from) != wantFrom {
+		t.Errorf("the attempt started from %q, want %q", c.from, wantFrom)
+	}
+	c.reply <- res
+	<-done
+}
+
+type testClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+// newCursorVault is a ready vault with a probeStep and a clock already past
+// vaultProbeSettle, so cursors are kept.
+func newCursorVault(t *testing.T) (*Vault, *probeStep, *testClock) {
+	t.Helper()
+	p := &probeStep{calls: make(chan probeCall)}
+	clock := &testClock{t: time.Now()}
+	c := testVaultConfig(t.TempDir())
+	c.Probe, c.Now = p.fn, clock.now
+	v := mustReady(t, c)
+	clock.set(clock.now().Add(vaultProbeSettle))
+	return v, p, clock
+}
+
+var errOutOfTime = fmt.Errorf("fake: %w", errProbeOutOfTime)
+
+// No cursor outlives what makes it unsafe: an entry made or destroyed, or
+// the probe's end.
+func TestProbeCursorDropped(t *testing.T) {
+	id := syncClientID(testXID)
+	k1, k2 := `{"ID":{"S":"row-1"}}`, `{"ID":{"S":"row-2"}}`
+	steps := map[string]func(*testing.T, *Vault, *probeStep){
+		"create": func(t *testing.T, v *Vault, _ *probeStep) {
+			if _, err := v.create(id); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"getOrCreate": func(t *testing.T, v *Vault, _ *probeStep) {
+			if _, _, err := v.getOrCreate(id, true); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"destroy with no entry": func(t *testing.T, v *Vault, _ *probeStep) {
+			if err := v.Destroy(id); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a sealed row found": func(t *testing.T, v *Vault, p *probeStep) {
+			p.run(t, v, id, k1, probeResult{found: true, reached: json.RawMessage(k1)})
+		},
+		"a clean end": func(t *testing.T, v *Vault, p *probeStep) {
+			p.run(t, v, id, k1, probeResult{})
+		},
+	}
+	for name, step := range steps {
+		t.Run(name, func(t *testing.T) {
+			v, p, _ := newCursorVault(t)
+			p.run(t, v, id, "", probeResult{reached: json.RawMessage(k1), err: errOutOfTime})
+			step(t, v, p)
+			v.mu.Lock()
+			kept := v.resume[id] != nil
+			v.mu.Unlock()
+			if kept {
+				t.Error("the cursor was kept")
+			}
+			p.run(t, v, id, "", probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+		})
+	}
+
+	// A failed Query keeps the cursor as well as a time-out does, and a
+	// cursor is the ClientID's own.
+	v, p, _ := newCursorVault(t)
+	p.run(t, v, id, "", probeResult{reached: json.RawMessage(k1), err: errors.New("query failed")})
+	p.run(t, v, syncClientID("other"), "", probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+	p.run(t, v, id, k1, probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+	p.run(t, v, id, k2, probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+}
+
+// In the first vaultProbeSettle after the vault opens, an attempt starts
+// from the beginning and keeps nothing.
+func TestProbeCursorSettle(t *testing.T) {
+	id := syncClientID(testXID)
+	k1, k2 := `{"ID":{"S":"row-1"}}`, `{"ID":{"S":"row-2"}}`
+	v, p, clock := newCursorVault(t)
+	p.run(t, v, id, "", probeResult{reached: json.RawMessage(k1), err: errOutOfTime})
+
+	// A restart: a new vault on the same file, opened now.
+	c := testVaultConfig(filepath.Dir(v.path))
+	c.Probe, c.Now = p.fn, clock.now
+	v = mustReady(t, c)
+	opened := clock.now()
+	for _, after := range []time.Duration{0, time.Minute, vaultProbeSettle - time.Second} {
+		clock.set(opened.Add(after))
+		p.run(t, v, id, "", probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+	}
+	v.mu.Lock()
+	n := len(v.resume)
+	v.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d cursors kept inside the settle window", n)
+	}
+	clock.set(opened.Add(vaultProbeSettle))
+	p.run(t, v, id, "", probeResult{reached: json.RawMessage(k2), err: errOutOfTime})
+	p.run(t, v, id, k2, probeResult{err: errOutOfTime, reached: json.RawMessage(k2)})
+}
+
+// An attempt that finishes after the ClientID's entry was made and destroyed
+// writes nothing back; of two attempts from the same cursor, the first to
+// finish moves it and the second does not move it back.
+func TestProbeCursorRaces(t *testing.T) {
+	id := syncClientID(testXID)
+	k1, k2, k3 := `{"ID":{"S":"row-1"}}`, `{"ID":{"S":"row-2"}}`, `{"ID":{"S":"row-3"}}`
+
+	t.Run("entry made and destroyed meanwhile", func(t *testing.T) {
+		v, p, _ := newCursorVault(t)
+		p.run(t, v, id, "", probeResult{reached: json.RawMessage(k1), err: errOutOfTime})
+		c, done := p.begin(v, id)
+		if _, err := v.create(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Destroy(id); err != nil {
+			t.Fatal(err)
+		}
+		c.reply <- probeResult{reached: json.RawMessage(k2), err: errOutOfTime}
+		<-done
+		p.run(t, v, id, "", probeResult{err: errOutOfTime})
+	})
+
+	t.Run("two attempts from one cursor", func(t *testing.T) {
+		v, p, _ := newCursorVault(t)
+		p.run(t, v, id, "", probeResult{reached: json.RawMessage(k1), err: errOutOfTime})
+		a, aDone := p.begin(v, id)
+		b, bDone := p.begin(v, id)
+		if string(a.from) != k1 || string(b.from) != k1 {
+			t.Fatalf("started from %s and %s", a.from, b.from)
+		}
+		a.reply <- probeResult{reached: json.RawMessage(k3), err: errOutOfTime}
+		<-aDone
+		b.reply <- probeResult{reached: json.RawMessage(k2), err: errOutOfTime}
+		<-bDone
+		p.run(t, v, id, k3, probeResult{reached: json.RawMessage(k3), err: errOutOfTime})
+	})
+}
+
+// One attempt fits inside go-sync's wait with 5 s to spare, and that wait
+// inside the vault server's WriteTimeout (ADR 0016). go-sync's number is read
+// from the patch it is set in.
+func TestProbeTimeoutsInOrder(t *testing.T) {
+	b, err := os.ReadFile("../gosync/0003-ngp-seal.patch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^\+\s*UnwrapTimeout\s*=\s*(\d+) \* time\.Second$`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("the 0003 patch sets no UnwrapTimeout")
+	}
+	secs, _ := strconv.Atoi(string(m[1]))
+	if wait := time.Duration(secs) * time.Second; wait != gosyncUnwrapWait {
+		t.Errorf("go-sync waits %v, gosyncUnwrapWait says %v", wait, gosyncUnwrapWait)
+	}
+	if vaultProbeTimeout+5*time.Second > gosyncUnwrapWait {
+		t.Errorf("vaultProbeTimeout %v leaves under 5 s of go-sync's %v", vaultProbeTimeout, gosyncUnwrapWait)
+	}
+	if gosyncUnwrapWait >= vaultWriteTimeout {
+		t.Errorf("go-sync's %v is not under the vault server's WriteTimeout %v", gosyncUnwrapWait, vaultWriteTimeout)
+	}
+	if vaultProbeSettle <= unwrapMaxCache*time.Second || vaultProbeSettle <= 15*time.Minute {
+		t.Errorf("vaultProbeSettle %v does not outlast go-sync's cache or a seal-idle run", vaultProbeSettle)
 	}
 }

@@ -136,8 +136,22 @@ has the entry (its key was made after the newest one), see "Recovering an
 account", (c), below.
 
 `vault: unwrap probe failed …` means identity could not reach DynamoDB for
-that check (or it took over 20 seconds). It answers 503 and tries again on the
-next request.
+that check. It answers 503 and tries again on the next request, and, like a
+probe out of time (below), keeps in memory how far it got, so the next request
+carries on from there rather than starting the partition over.
+
+`vault: unwrap probe out of time client=<ClientID>: the next request carries
+on` (or `create`) means the account's partition is too big to search in one
+20-second attempt. That is progress, not a fault: identity answers 503, keeps
+in memory how far it got, and the next request for that ClientID carries on
+from there (ADR 0016). After enough retries the search reaches the end and the
+key is made; a partition that needs N times 20 seconds needs about N tries,
+spaced by the browser's back-off. Two things restart the search from the
+beginning: any identity restart, and, for the first 16 minutes after identity
+starts, every attempt (none keeps a cursor then, since a key from before the
+restart may still be sealing rows). So after a restart a big account's first
+sync can stay at 503 for 16 minutes plus its N tries. Nothing to do unless it
+never ends; then look for `probe failed` lines for the same ClientID.
 
 ## Restoring an older vault.json
 
@@ -255,8 +269,9 @@ and timeouts), and a build that fails leaves sync down. Do not run
 0. **Before the deploy, time identity's probe on the largest partitions.**
    Read-only, at a quiet time, on the VM. The first sync of each account after
    the deploy makes identity search the account's whole partition for a sealed
-   row before it makes a key, within 20 seconds (`vaultProbeTimeout`, 8 seconds
-   per DynamoDB call). Find the ten largest partitions, then time the
+   row before it makes a key, 20 seconds an attempt (`vaultProbeTimeout`), and
+   an attempt out of time answers 503 and the next carries on where it
+   stopped (ADR 0016). Find the ten largest partitions, then time the
    probe-shaped query on each:
 
    ```sh
@@ -270,12 +285,13 @@ and timeouts), and a build that fails leaves sync down. Do not run
      --expression-attribute-values "{\":c\":{\"S\":\"<ClientID>\"},\":m\":{\"B\":\"AE5HUwE=\"}}"'
    ```
 
-   **The rule:** if the slowest takes 10 seconds or more (`real` in `time`'s
-   output), do not deploy. That account's first unwrap would run out of time
-   on every retry, since the probe starts again from the beginning each time,
-   and its sync would answer 503 for good. The deploy then waits for a probe
-   that resumes across retries (a change to `identity/vault.go`, its own
-   issue).
+   **What to expect:** a partition whose query takes T seconds (`real` in
+   `time`'s output) gets its key after about T / 20 attempts, rounded up, each
+   answered 503 until the last, and none of them keeps its place in the
+   first 16 minutes after identity starts. Note the accounts over 20 seconds:
+   their sync stays at 503 for a while after the deploy, and the log shows
+   `probe out of time` lines for them until it ends. That is not a reason not
+   to deploy.
 1. **Identity first**, with the vault ready: its log says `vault ready: …`
    ("What a healthy start logs"). `VAULT_INTERNAL_SECRET` is already in
    `.env`; go-sync reads the same value.

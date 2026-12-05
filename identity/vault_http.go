@@ -32,6 +32,16 @@ import (
 const (
 	vaultBodyMax   = 4096
 	unwrapMaxCache = 900 // seconds go-sync may keep a key
+	// gosyncUnwrapWait mirrors UnwrapTimeout in gosync/0003-ngp-seal.patch: how
+	// long go-sync waits for /vault/unwrap and /vault/create. It is not set
+	// here; a test reads it from the patch and checks the order
+	// vaultProbeTimeout + 5 s <= gosyncUnwrapWait < vaultWriteTimeout.
+	gosyncUnwrapWait = 25 * time.Second
+	// vaultWriteTimeout is the vault server's WriteTimeout. It stays above
+	// go-sync's 25 s wait, so an answer go-sync still waits for is never cut
+	// off, and 10 s above vaultProbeTimeout, so a probe out of time still
+	// answers its 503.
+	vaultWriteTimeout = 30 * time.Second
 )
 
 var clientIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -45,9 +55,11 @@ type vaultServer struct {
 // startVaultFromEnv opens the vault from the environment, starts its listener
 // and returns it, ready or off; identity runs either way.
 func startVaultFromEnv(app *App) *Vault {
-	var probe func(context.Context, string) (bool, error)
+	var probe probeFunc
 	if d := app.dynamo; d != nil {
-		probe = func(ctx context.Context, clientID string) (bool, error) { return probeSealedRows(ctx, d, clientID) }
+		probe = func(ctx context.Context, clientID string, from json.RawMessage) (bool, json.RawMessage, error) {
+			return probeSealedRows(ctx, d, clientID, from)
+		}
 	}
 	v := openVault(vaultConfig{
 		Path:           vaultPathFor(app.cfg.DataFile),
@@ -64,7 +76,7 @@ func startVaultFromEnv(app *App) *Vault {
 		Handler:           (&vaultServer{a: app, v: v}).mux(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       20 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      vaultWriteTimeout,
 		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
@@ -171,9 +183,14 @@ func (s *vaultServer) verifyToken(tok string) (*Claims, string, bool) {
 }
 
 // probe runs the search for sealed rows before a key is made, and logs what
-// stops it. ok is false when no key may be made.
+// stops it. ok is false when no key may be made. The probe's cursor is never
+// logged: it holds a row ID.
 func (s *vaultServer) probe(ctx context.Context, route, clientID string) bool {
 	found, err := s.v.probeSealed(ctx, clientID)
+	if errors.Is(err, errProbeOutOfTime) {
+		log.Printf("vault: %s probe out of time client=%s: the next request carries on", route, clientID)
+		return false
+	}
 	if err != nil {
 		log.Printf("vault: %s probe failed client=%s: %v", route, clientID, err)
 		return false

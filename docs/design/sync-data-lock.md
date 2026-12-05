@@ -174,9 +174,23 @@ fixed nonce exists only in the test; production code takes no nonce as input.
   logs the ClientID as **sealed without a key**. A new key would open none of
   those rows, and every row sealed under it would be one the backup cannot
   open; refusing leaves the rows and the file exactly as they were, so
-  restoring `vault.json` from its backup still opens them. A probe that fails
-  (DynamoDB unreachable or an error) or runs past 20 seconds also answers 503
-  and writes nothing; the next request probes again. The probe runs before
+  restoring `vault.json` from its backup still opens them. A probe attempt
+  that fails (DynamoDB unreachable or an error) or runs past 20 seconds
+  (`vaultProbeTimeout`, a hard bound: a DynamoDB call in flight is abandoned)
+  also answers 503 and writes nothing. It keeps, in identity's memory only,
+  the last `LastEvaluatedKey` it read in full, and the next request for the
+  same ClientID carries on from there, so a partition too big for one attempt
+  gets its key after enough retries (ADR 0016). The cursor is safe because
+  sealing needs a key and a key needs an entry: it is dropped when an entry
+  is made or destroyed for the ClientID, when the probe ends (a sealed row
+  found, or the end reached), and by any restart, and an attempt that began
+  before an entry was made and destroyed writes nothing back. For the first
+  16 minutes after the vault opens (`vaultProbeSettle`, go-sync's 900-second
+  key cache plus a minute, which also covers a 15-minute `seal-idle` run), a
+  key from before a restart onto an older `vault.json` may still be sealing
+  rows, so attempts then start from the beginning and keep nothing. The
+  cursor is never in `vault.json`: a restored file would bring back a cursor
+  older than the rows it skips. The probe runs before
   the vault's mutex is taken (it is an HTTP call), and the entry is looked up
   again under the mutex before the insert. A sealed row cannot appear in
   between, because sealing needs a key, and a key needs an entry, which the
@@ -589,8 +603,8 @@ account record.
     counts are incomplete, with no number presented as the total, so the
     counts and the lists never disagree silently. The wording of that note
     is Or's, with the rest of the viewer's copy. The probe before a key is
-    made has its own bound (20 seconds, under "No key is ever made…"), and
-    answers 503 when it runs out.
+    made has its own bound (20 seconds an attempt, under "No key is ever
+    made…"), and answers 503 when it runs out; the next attempt carries on.
   - It does not use `ClientIDDataTypeMtimeIndex`, which projects only
     `Folder` besides its keys (`gosync/table.json`) and has no `Specifics`.
     Deleted rows are skipped, as for the counts. It opens sealed rows with the
