@@ -63,18 +63,53 @@ the table or of Redis on its own.
 - **A forget or a wipe beats an answer in flight.** Each account has a
   counter. `Forget` drops the account's cached keys, bumps the counter and
   cancels its pass. An unwrap or a `/vault/sealed` answer that began before the
-  bump caches nothing and adds nothing to the sealed set. `Wiped` is `Forget`
-  plus removal from the sealed set, and only the wipe calls it.
+  bump caches nothing and adds nothing to the sealed set. A request whose
+  counter has moved on since it began is stale: the wrapper refuses its writes,
+  the item count included, and flags it, so the device gets 500 and retries.
+  Removing another device of the account can do that to a commit in flight;
+  the retry fetches the key again.
+- **The wipe drops the account's keys first, waits for its requests, then
+  deletes the rows.** `0002`'s wipe calls `BeginWipe` before its first marker.
+  `BeginWipe` forgets the account, takes it out of the sealed set, refuses its
+  new sync requests with 503 until the wipe returns, and waits, at most 10
+  seconds, for the requests already in flight. `NGPVault` counts each request
+  of an account for its whole lifetime. Only then does the wipe write the
+  marker and delete the partition. Commits run on a context nothing cancels,
+  so without the wait a commit past every check could write a sealed row after
+  the wipe's last query. Identity then destroys the vault entry, and the same
+  person signing up again, with the same ClientID, would be refused by
+  identity's probe ("sealed without a key") for good. Keys first is the right
+  order: dropping them after the rows would leave a cached key writing for the
+  whole wipe. The design document says the wipe also forgets the account
+  without giving an order. The "cache keys" `0002`'s comment puts last are
+  Redis keys, not data keys. If the 10 seconds run out, the wipe goes on and
+  logs it, and the stale counter still stops each later write of those
+  requests.
 - **A walk that sealed nothing waits before the next:** 1 second, doubling to
   30, back to 1 once a row is sealed. ADR 0010 says walk again until clean or
   the key lapses; this keeps a row that cannot be sealed from spinning for 15
   minutes.
+- **At most two sync passes run at once in the process** (`MaxPasses`), one per
+  account. An account whose pass ended unmarked gets its next pass no sooner
+  than 60 seconds later (`PassRetryAfter`), after one of its requests. On a
+  1 GB VM, the first syncs after the deploy then seal two accounts at a time;
+  the others are sealed by later requests.
 - **`seal-idle` adds `done` to ADR 0010's nine counts.** It starts no new
   account 10 minutes after the call began and never stops inside one: the 15
   minutes per account are ADR 0010's. It lifts the admin listener's write
   deadline for its own request only.
 - **go-sync waits 25 seconds for `/vault/unwrap` and `/vault/create`,** and 10
-  for `/vault/sealed`, because identity's probe can take 20.
+  for `/vault/sealed`, because identity's probe can take 20
+  (`vaultProbeTimeout` in `identity/vault.go`, with 8 seconds per DynamoDB
+  call). ADR 0010 and the design document still give the probe 30 seconds;
+  the code's 20 is what holds, and 25 stays above it. Their text is to be
+  brought in line separately.
+- **go-sync follows no redirect from identity.** A 307 or 308 would send the
+  device's token, or the operator's header, again to wherever the answer
+  pointed. A 3xx is an answer that does not check out: 503.
+- **A request's key is zeroed and dropped when the request ends,** even if the
+  handler panics. A use after that finds no key, never an all-zero one of the
+  right length.
 
 ## What this rules out
 
@@ -107,7 +142,17 @@ the table or of Redis on its own.
   and a table backup taken before sealing holds readable rows; the runbook
   says to delete that backup once sealing is confirmed.
 - **No way back.** Once a row is sealed, go-sync cannot go back to a build
-  without `0003`.
+  without `0003`. Such a build would send sealed bytes to devices, and write
+  readable rows into accounts marked sealed, which then fail closed.
+- **Not every byte in the table is sealed.** Rows not sealed yet, partitions
+  `seal-idle` leaves (skipped, unsealed, orphans, partly sealed), the key
+  attributes (`ClientID`, `ID`), the client-tag hashes (an unsalted SHA-1 of
+  inputs that can often be guessed), and every other attribute of a row
+  (versions, times, the data type, the parent, the position, the deleted and
+  folder flags, the originator IDs, the server-defined tags) stay readable in
+  a copy of the table. So do the tag, count and marker items.
+- **A wipe can wait up to 10 seconds** for the account's requests in flight,
+  and refuses its new requests (503) while it runs.
 
 ## What would make this worth revisiting
 

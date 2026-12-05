@@ -2,21 +2,26 @@ name: ngp-sync
 
 # Local dev:   docker compose up -d --build        (reach go-sync on :8295, identity on :8300)
 # Production:  docker compose --profile prod up -d --build   (adds Caddy/TLS on 80/443)
+#              On the VM, go-sync's image is built elsewhere and loaded, never
+#              built there (docs/runbooks/key-vault.md, "Deploying it").
 
 services:
   gosync:
-    # Builds brave/go-sync at the ref pinned in .env with the ngp patches
-    # applied (gosync/Dockerfile, gosync/000*.patch). Only ngp JWTs sync:
-    # with the sync data lock (0003, ADR 0010) Brave-style tokens get 401.
+    # Builds brave/go-sync at the ref pinned in .env (default: the tested
+    # commit, never a moving branch) with the ngp patches applied
+    # (gosync/Dockerfile, gosync/000*.patch). Only ngp JWTs sync: with the
+    # sync data lock (0003, ADR 0010) Brave-style tokens get 401.
     build:
       context: ./gosync
       args:
-        GO_SYNC_REF: ${GO_SYNC_REF:-master}
+        GO_SYNC_REF: ${GO_SYNC_REF:-31ad41afd4d33e3fd7434b4cc54c17c2f2f6f9c0}
     restart: unless-stopped
     depends_on:
       dynamo-init:
         condition: service_completed_successfully
       redis:
+        condition: service_started
+      identity:                           # every sync asks identity's vault for a key
         condition: service_started
     environment:
       - ENV=local
@@ -146,7 +151,7 @@ services:
       context: ./gosync
       target: builder
       args:
-        GO_SYNC_REF: ${GO_SYNC_REF:-master}
+        GO_SYNC_REF: ${GO_SYNC_REF:-31ad41afd4d33e3fd7434b4cc54c17c2f2f6f9c0}
     depends_on:
       - gosync-test-dynamo
       - gosync-test-redis

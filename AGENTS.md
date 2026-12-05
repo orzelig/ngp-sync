@@ -112,7 +112,12 @@ It does not cover gosync, which needs DynamoDB and Redis:
   complete walk of its partition, following `LastEvaluatedKey` to the end,
   found no row without the magic. Removing a device calls go-sync's
   `/admin/vault/forget` (`identity/vault_forget.go`); a failure there never
-  fails the removal.
+  fails the removal. The wipe drops the account's keys first and waits for
+  its sync requests in flight (`BeginWipe`, ADR 0012) before it deletes a row,
+  and a request whose counter moved writes nothing more: a sealed row that
+  outlived a wipe would lock out the same person signing up again. go-sync's
+  production image is built off the VM and loaded there, never built on the
+  e2-micro (`docs/runbooks/key-vault.md`, "Deploying it").
 - **The web viewer is GET only and opens four data types only**
   (`identity/viewer*.go`, ADR 0013): bookmarks 32904, history 963985, open
   tabs 50119 and reading list 411028. It asks the vault in process with
@@ -165,7 +170,9 @@ what that pull request is subject to.
 - `identity/dynamo.go` @orzelig (reads and deletes sync data)
 - `identity/admin*` @orzelig (admin endpoints)
 - `identity/vault*.go` @orzelig (the key vault and its routes)
-- `identity/viewer*` @orzelig (the web viewer: a second reader of synced data)
+- `identity/viewer*.go` @orzelig (the web viewer: a second reader of synced data)
+- `identity/seal*.go` @orzelig (opens sealed rows)
+- `identity/pbwire*.go` @orzelig (parses untrusted bytes)
 - `identity/Dockerfile` @orzelig
 - `Makefile` @orzelig (what ci checks)
 - `.github/` @orzelig

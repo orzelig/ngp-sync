@@ -150,6 +150,47 @@ func TestGoSyncSealCompose(t *testing.T) {
 	}
 }
 
+// go-sync is built at the pinned commit unless .env names another, never at a
+// moving branch: compose's defaults, the Dockerfile's and .env.example's are
+// the same commit. gosync starts after identity, whose vault every sync asks,
+// and its Dockerfile cross-compiles, so the VM's image is never built there.
+func TestGoSyncPinnedAndOrdered(t *testing.T) {
+	env, err := os.ReadFile("../.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^GO_SYNC_REF=([0-9a-f]{40})$`).FindSubmatch(env)
+	if m == nil {
+		t.Fatal(".env.example pins no 40-character GO_SYNC_REF")
+	}
+	pinned := string(m[1])
+	svc := composeServices(t)
+	for _, name := range []string{"gosync", "gosync-test"} {
+		if !strings.Contains(svc[name], "GO_SYNC_REF: ${GO_SYNC_REF:-"+pinned+"}\n") {
+			t.Errorf("the %s service does not default GO_SYNC_REF to %s", name, pinned)
+		}
+	}
+	if !regexp.MustCompile(`(?s)depends_on:.*\n      identity:[ \t]*(#[^\n]*)?\n`).MatchString(svc["gosync"]) {
+		t.Error("gosync does not depend on identity")
+	}
+	df, err := os.ReadFile("../gosync/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ARG GO_SYNC_REF=" + pinned + "\n",
+		"FROM --platform=$BUILDPLATFORM ",
+		`GOARCH="${TARGETARCH}"`,
+	} {
+		if !strings.Contains(string(df), want) {
+			t.Errorf("gosync/Dockerfile lacks %q", want)
+		}
+	}
+	if strings.Contains(string(df), "GO_SYNC_REF=master") {
+		t.Error("gosync/Dockerfile defaults GO_SYNC_REF to master")
+	}
+}
+
 // sealDocs is what this change wrote about sealing: ADR 0012, the runbook's
 // go-sync section, and the README and AGENTS.md lines that name the patch or
 // the seal.
@@ -198,6 +239,19 @@ func TestSealDocsWording(t *testing.T) {
 	for name, text := range docs {
 		if m := banned.FindString(text); m != "" {
 			t.Errorf("%s says %q", name, m)
+		}
+	}
+	// A copy of the table shows ciphertext only for the rows sealed so far, and
+	// the docs list what stays readable.
+	overclaim := regexp.MustCompile(`(?i)shows\s+only\s+ciphertext\s+for\s+contents`)
+	for name, text := range docs {
+		if m := overclaim.FindString(text); m != "" {
+			t.Errorf("%s says %q of every row", name, m)
+		}
+	}
+	for _, want := range []string{"the rows sealed so far", "What such a copy still", "client-tag hashes"} {
+		if !strings.Contains(strings.Join(strings.Fields(docs["runbook"]), " "), want) {
+			t.Errorf("the runbook's go-sync section lacks %q", want)
 		}
 	}
 	if !strings.Contains(docs["runbook"], "The server holds the keys and can read synced data.") {
