@@ -767,16 +767,15 @@ index 5816f14..73b858f 100644
  		rec := httptest.NewRecorder()
 diff --git a/ngpseal/backfill.go b/ngpseal/backfill.go
 new file mode 100644
-index 0000000..0f567fd
+index 0000000..d1c9d65
 --- /dev/null
 +++ b/ngpseal/backfill.go
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,363 @@
 +package ngpseal
 +
 +import (
 +	"bytes"
 +	"context"
-+	"encoding/base64"
 +	"encoding/json"
 +	"net/http"
 +	"regexp"
@@ -1078,13 +1077,12 @@ index 0000000..0f567fd
 +		return false
 +	}
 +	var a struct {
-+		Key string `json:"key"`
++		Key json.RawMessage `json:"key"`
 +	}
 +	_ = json.Unmarshal(body, &a)
-+	key, err := base64.StdEncoding.DecodeString(a.Key)
++	key := decodeKey(a.Key)
 +	clear(body)
-+	if err != nil || len(key) != KeySize {
-+		clear(key)
++	if key == nil {
 +		log.Error().Str("clientID", clientID).Msg("ngp seal: seal-idle create answer does not check out")
 +		c.Errors++
 +		return false
@@ -1287,10 +1285,10 @@ index 0000000..cb1a981
 +}
 diff --git a/ngpseal/keys.go b/ngpseal/keys.go
 new file mode 100644
-index 0000000..d967ced
+index 0000000..7f70799
 --- /dev/null
 +++ b/ngpseal/keys.go
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,436 @@
 +package ngpseal
 +
 +import (
@@ -1504,10 +1502,29 @@ index 0000000..d967ced
 +}
 +
 +type unwrapAnswer struct {
-+	ClientID  string `json:"client_id"`
-+	Key       string `json:"key"`
-+	ExpiresIn int64  `json:"expires_in"`
-+	Sealed    bool   `json:"sealed"`
++	ClientID  string          `json:"client_id"`
++	Key       json.RawMessage `json:"key"`
++	ExpiresIn int64           `json:"expires_in"`
++	Sealed    bool            `json:"sealed"`
++}
++
++// decodeKey decodes a data key from the raw JSON value of an answer's "key":
++// a string of standard base64. It decodes straight from those bytes into a
++// new buffer, so no Go string ever holds the key, and zeroes raw before it
++// returns. It returns nil unless the value is a KeySize-byte key.
++func decodeKey(raw json.RawMessage) []byte {
++	defer clear(raw)
++	enc := base64.StdEncoding
++	if len(raw) != enc.EncodedLen(KeySize)+2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
++		return nil
++	}
++	key := make([]byte, enc.DecodedLen(enc.EncodedLen(KeySize)))
++	n, err := enc.Decode(key, raw[1:len(raw)-1])
++	if err != nil || n != KeySize {
++		clear(key)
++		return nil
++	}
++	return key[:n:n]
 +}
 +
 +type errorAnswer struct {
@@ -1534,11 +1551,16 @@ index 0000000..d967ced
 +		return 0, nil, err
 +	}
 +	defer rsp.Body.Close()
-+	out, err := io.ReadAll(io.LimitReader(rsp.Body, maxAnswerBytes))
-+	if err != nil {
++	// One buffer, never grown, so the answer (which can carry a key) has one
++	// copy here for the caller to zero, not stale copies left by io.ReadAll.
++	// The HTTP transport's own read buffers are not go-sync's to zero.
++	out := make([]byte, maxAnswerBytes)
++	n, err := io.ReadFull(rsp.Body, out)
++	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
++		clear(out)
 +		return 0, nil, err
 +	}
-+	return rsp.StatusCode, out, nil
++	return rsp.StatusCode, out[:n], nil
 +}
 +
 +func errorWord(body []byte) string {
@@ -1572,13 +1594,14 @@ index 0000000..d967ced
 +	}
 +	var a unwrapAnswer
 +	if err := json.Unmarshal(body, &a); err != nil {
++		clear(a.Key)
++		clear(body)
 +		log.Error().Str("clientID", clientID).Msg("ngp seal: unwrap answer is not JSON")
 +		return nil, 0, false, KeyUnavailable
 +	}
-+	key, err := base64.StdEncoding.DecodeString(a.Key)
-+	a.Key = ""
++	key := decodeKey(a.Key)
 +	clear(body)
-+	if err != nil || len(key) != KeySize || a.ClientID != clientID || a.ExpiresIn <= 0 {
++	if key == nil || a.ClientID != clientID || a.ExpiresIn <= 0 {
 +		clear(key)
 +		log.Error().Str("clientID", clientID).Msg("ngp seal: unwrap answer does not check out")
 +		return nil, 0, false, KeyUnavailable
@@ -1704,10 +1727,10 @@ index 0000000..d967ced
 +}
 diff --git a/ngpseal/keys_test.go b/ngpseal/keys_test.go
 new file mode 100644
-index 0000000..c5d3571
+index 0000000..82fe8c7
 --- /dev/null
 +++ b/ngpseal/keys_test.go
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,278 @@
 +package ngpseal
 +
 +// The key cache, the sealed set and the counter, with a stepped clock and a
@@ -1852,6 +1875,44 @@ index 0000000..c5d3571
 +			t.Fatalf("outcome %v", out)
 +		}
 +	})
++}
++
++// The key is decoded from the answer's bytes, never from a Go string, and the
++// raw value is zeroed whatever the outcome.
++func TestNGPUnitDecodeKey(t *testing.T) {
++	want := make([]byte, KeySize)
++	for i := range want {
++		want[i] = byte(i)
++	}
++	cases := []struct {
++		name string
++		raw  string
++		ok   bool
++	}{
++		{"good", `"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="`, true},
++		{"31 bytes", `"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="`, false},
++		{"33 bytes", `"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"`, false},
++		{"URL alphabet", `"-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_v7-_s="`, false},
++		{"not a string", `[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]`, false},
++		{"JSON escape", `"\u0041AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="`, false},
++		{"null", `null`, false},
++		{"missing", ``, false},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			raw := []byte(c.raw)
++			key := decodeKey(raw)
++			if c.ok != (key != nil) {
++				t.Fatalf("got key %v, want ok %v", key != nil, c.ok)
++			}
++			if c.ok && (!bytes.Equal(key, want) || cap(key) != KeySize) {
++				t.Fatalf("key %x (cap %d), want %x", key, cap(key), want)
++			}
++			if len(raw) > 0 && !bytes.Equal(raw, make([]byte, len(raw))) {
++				t.Fatalf("raw value left unzeroed: %q", raw)
++			}
++		})
++	}
 +}
 +
 +func TestNGPUnitForgetDropsOneAccount(t *testing.T) {

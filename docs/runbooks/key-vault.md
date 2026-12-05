@@ -230,17 +230,30 @@ and titles.
 1. **Identity first**, with the vault ready: its log says `vault ready: …`
    ("What a healthy start logs"). `VAULT_INTERNAL_SECRET` is already in
    `.env`; go-sync reads the same value.
-2. **Back up the sync table** before go-sync changes it. Stop go-sync so
-   nothing writes while you copy, then copy the DynamoDB data off the VM:
+2. **Back up the sync table** before go-sync changes it. Build the new image
+   first, so sync is down only for the copy and not for a Go build on the VM.
+   Then stop go-sync so nothing writes while you copy, and copy the DynamoDB
+   data out of its container, in `~/ngp-sync` on the VM:
 
    ```sh
+   docker compose build gosync
    docker compose stop gosync
-   docker compose cp dynamo:/data "dynamo-before-seal-$(date -u +%F)"
+   docker compose cp dynamo:/data dynamo-before-seal
    ```
 
-   **That backup holds readable rows.** Keep it off the VM, and delete it once
-   sealing is confirmed (step 5), in any case within 14 days.
-3. **Then go-sync:** `docker compose up -d --build gosync`. Its log says
+   **That backup holds readable rows.** Move it off the VM straight away, from
+   your own computer (`$NAME` is the VM's name, as in `provision/gcloud.sh`),
+   and delete the copy left on the VM:
+
+   ```sh
+   gcloud compute scp --recurse "$NAME:~/ngp-sync/dynamo-before-seal" "./dynamo-before-seal-$(date -u +%F)"
+   gcloud compute ssh "$NAME" -- 'rm -rf ~/ngp-sync/dynamo-before-seal'
+   ```
+
+   Delete your own copy once sealing is confirmed (step 5), in any case within
+   14 days.
+3. **Then go-sync:** `docker compose up -d gosync`, which starts the image
+   built in step 2 (`--build` would build it again). Its log says
    `ngp seal: sealing is on`. It does not start, and logs why, when
    `VAULT_URL` or `VAULT_INTERNAL_SECRET` is missing, when the secret is
    shorter than 32 characters or equals `SYNC_JWT_SECRET` or
@@ -295,9 +308,11 @@ every run (`docker compose logs gosync | grep seal-idle`), so a run whose
 | `errors` | Identity answered 503, or DynamoDB failed | Read both logs, run again |
 | `orphans` | No account owns the partition (a Brave-style token's, for one); ClientID in the log | Its rows stay as they are |
 
-Other answers: 409, a run is already going; 502, with the counts so far,
-identity did not answer or refused `SYNC_ADMIN_SECRET`; 401, the secret is
-wrong. The run never asks identity to open an existing key, and it stops
+Other answers: 409, a run is already going; 502, identity did not answer or
+refused `SYNC_ADMIN_SECRET`; 401, the secret is wrong. On any answer but 200,
+busybox `wget` prints only `server returned error: HTTP/1.1 …` and drops the
+body, so read the counts so far from the log line `ngp seal: seal-idle run
+ended` (`docker compose logs gosync | grep seal-idle`). The run never asks identity to open an existing key, and it stops
 starting new accounts 10 minutes after it began.
 
 ### No rollback
