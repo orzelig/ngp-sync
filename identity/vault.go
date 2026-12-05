@@ -504,6 +504,22 @@ func (v *Vault) getOrCreate(clientID string, mayCreate bool) ([]byte, bool, erro
 	return dk, false, err
 }
 
+// Get returns clientID's data key when it has an entry, and found = false
+// when it has none. It never creates an entry and never saves the file: the
+// web viewer (viewer.go, ADR 0013) reads with it, and a key made there would
+// make seal-idle skip the account for good (ADR 0012). The vault off, or an
+// entry that does not open, is an error. The caller zeroes the key.
+func (v *Vault) Get(clientID string) (key []byte, found bool, err error) {
+	dk, _, err := v.getOrCreate(clientID, false)
+	if errors.Is(err, errNoEntry) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return dk, true, nil
+}
+
 // create makes clientID's data key when it has no entry. It never opens an
 // existing one: errEntryExists carries nothing.
 func (v *Vault) create(clientID string) ([]byte, error) {

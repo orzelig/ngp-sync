@@ -15,6 +15,10 @@ before changing it, and what Or has to look at before it merges.
 | `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, destroy the account's vault entry, then delete the record (ADR 0008, ADR 0010, `docs/runbooks/account-deletion.md`) |
 | `identity/vault.go` | The key vault: one data key per account in `vault.json` beside `DATA_FILE`, wrapped by `VAULT_MASTER_KEY`; readiness, rotation, create, mark sealed, destroy (ADR 0010, ADR 0015, `docs/runbooks/key-vault.md`) |
 | `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`:8302`, compose network only): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
+| `identity/viewer.go` | The web viewer: `GET /account/data` and its four kind pages for a signed-in user, read-only, no script (ADR 0013) |
+| `identity/viewer_read.go` | The viewer's read-only reader of go-sync's table: `Query` on `ClientIDDataTypeMtimeIndex`, `BatchGetItem`, folder tree and device groups (ADR 0013) |
+| `identity/seal.go` | Opens go-sync's sealed rows for the viewer; no seal function outside tests (ADR 0010, ADR 0013) |
+| `identity/pbwire.go` | The viewer's standard-library protobuf wire reader, with each field cited from go-sync's `sync_pb` at `GO_SYNC_REF` |
 | `site/` | ngp.one, static HTML served by Caddy; the download page reads its link and version from the served update manifest (ADR 0003) |
 | `site/tokens.css` | The design-token source: NGP's design3 colours, glass layers, type sizes and font stack as `--ngp-*` custom properties, in one `:root` rule and nothing else (ADR 0004) |
 | `site/update/` | The browser's signed update manifest: now only the seed for an empty `/var/lib/ngp-update` on the VM, which is what ngp.one serves. Never edited by hand |
@@ -109,6 +113,14 @@ It does not cover gosync, which needs DynamoDB and Redis:
   found no row without the magic. Removing a device calls go-sync's
   `/admin/vault/forget` (`identity/vault_forget.go`); a failure there never
   fails the removal.
+- **The web viewer is GET only and opens four data types only**
+  (`identity/viewer*.go`, ADR 0013): bookmarks 32904, history 963985, open
+  tabs 50119 and reading list 411028. It asks the vault in process with
+  `Vault.Get`, after the sign-in check, never creates a data key, and never
+  calls `/vault/unwrap` or `/vault/create`. It reads the sync table with
+  `Query` and `BatchGetItem` only. Identity has no function that seals a row.
+  A change to which kinds the viewer shows changes `site/privacy.html` in the
+  same pull request, with Or's approval.
 - **A session or access token counts only for the account that exists now**
   (`currentAccount`, `identity/session.go`, ADR 0008): a user record, and
   issued no earlier than its `CreatedAt`, in whole seconds. Read a session only
@@ -153,6 +165,7 @@ what that pull request is subject to.
 - `identity/dynamo.go` @orzelig (reads and deletes sync data)
 - `identity/admin*` @orzelig (admin endpoints)
 - `identity/vault*.go` @orzelig (the key vault and its routes)
+- `identity/viewer*` @orzelig (the web viewer: a second reader of synced data)
 - `identity/Dockerfile` @orzelig
 - `Makefile` @orzelig (what ci checks)
 - `.github/` @orzelig

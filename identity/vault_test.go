@@ -586,3 +586,43 @@ func TestProbeSealedRows(t *testing.T) {
 		t.Error("a probe past its deadline is not an error")
 	}
 }
+
+// K (check 4): Get opens an existing entry and never makes one.
+func TestVaultGetNeverCreates(t *testing.T) {
+	c := testVaultConfig(t.TempDir())
+	v := mustReady(t, c)
+	id := syncClientID("viewer")
+	before := readFile(t, c.Path)
+	k, found, err := v.Get(id)
+	if err != nil || found || k != nil {
+		t.Fatalf("Get with no entry: %v %v %v", k != nil, found, err)
+	}
+	if !bytes.Equal(before, readFile(t, c.Path)) {
+		t.Fatal("Get with no entry changed vault.json")
+	}
+	if _, err := v.create(id); err != nil {
+		t.Fatalf("create after Get: %v", err)
+	}
+	want, _, err := v.getOrCreate(id, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := v.Get(id)
+	if err != nil || !found || !bytes.Equal(got, want) {
+		t.Fatalf("Get of an existing entry: %v %v", found, err)
+	}
+
+	off := openVault(vaultConfig{Path: filepath.Join(t.TempDir(), vaultFileName)})
+	if _, _, err := off.Get(id); !errors.Is(err, errVaultOff) {
+		t.Fatalf("Get with the vault off: %v", err)
+	}
+	broken := mustReady(t, c)
+	broken.mu.Lock()
+	e := broken.file.Keys[id]
+	e.Wrapped = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 60))
+	broken.file.Keys[id] = e
+	broken.mu.Unlock()
+	if _, _, err := broken.Get(id); !errors.Is(err, errEntryBroken) {
+		t.Fatalf("Get of an entry that does not open: %v", err)
+	}
+}
