@@ -136,7 +136,9 @@ has the entry (its key was made after the newest one), see "Recovering an
 account", (c), below.
 
 `vault: unwrap probe failed …` means identity could not reach DynamoDB for
-that check. It answers 503 and tries again on the next request.
+that check. It answers 503 and tries again on the next request, and, like a
+probe out of time (below), keeps in memory how far it got, so the next request
+carries on from there rather than starting the partition over.
 
 `vault: unwrap probe out of time client=<ClientID>: the next request carries
 on` (or `create`) means the account's partition is too big to search in one
