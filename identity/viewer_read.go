@@ -230,7 +230,13 @@ func (r *syncReader) getRows(ctx context.Context, clientID string, ids []string)
 				return nil, errViewTable
 			}
 			if try > 0 {
-				time.Sleep(time.Duration(try) * 50 * time.Millisecond)
+				t := time.NewTimer(time.Duration(try) * 50 * time.Millisecond)
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+					t.Stop()
+					return nil, errViewTimeout
+				}
 			}
 			body := map[string]any{"RequestItems": map[string]any{r.d.table: map[string]any{
 				"Keys":                 keys,

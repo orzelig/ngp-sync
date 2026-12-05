@@ -56,7 +56,10 @@ them, and this record keeps them.
   looks complete. Some rows cannot be shown: one that does not open, one whose
   browser-encrypted field is set, or one missing its kind's field. Those are
   counted in one line and never printed or logged. At most two viewer reads
-  run at once, each within 20 seconds.
+  run at once, and at most one per account, so one sign-in cannot take both.
+  Each read has a 20-second deadline. One DynamoDB call can still run past
+  it, up to `dynamoClient`'s own 8-second timeout, because that client takes
+  no context.
 - **The pages allow no script.** Every answer carries `Cache-Control:
   no-store`, `Referrer-Policy: no-referrer`, `nosniff`, and a CSP of
   `default-src 'none'` that allows the one style block by its hash. There is
@@ -65,6 +68,19 @@ them, and this record keeps them.
 - Identity has no function that seals: `identity/seal.go` only opens. Its
   test vector is go-sync's, so a change to the sealed format changes both in
   one pull request.
+
+## Deploy and rollback
+
+- **Identity deploys before the merge.** The pull request changes identity
+  and `site/privacy.html` together. `site/` is live on ngp.one about 17
+  minutes after a merge to `main`, but identity is live only after Or's
+  redeploy. So identity is deployed from the pull request's head first, or
+  the privacy page would describe pages that do not exist yet.
+- **Rolling the viewer back reverts the privacy line in the same pull
+  request.** The Your choices sentence names the viewer. Reverting identity
+  without it leaves the privacy page describing pages that are gone.
+- Nothing else needs undoing. The viewer writes nothing to the sync table or
+  to `vault.json`, and adds no variable, port or proxy rule.
 
 ## What this rules out
 

@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,8 +50,57 @@ type viewer struct {
 	// rows reads the table; nil when it is not configured.
 	rows *syncReader
 
-	slots chan struct{}
-	now   func() time.Time
+	// slots bounds the reads the whole process runs at once; reading holds
+	// the ClientIDs with a read running, one each, so one account cannot take
+	// every slot. slotWait is how long a request waits for both.
+	slots    chan struct{}
+	slotWait time.Duration
+	readMu   sync.Mutex
+	reading  map[string]chan struct{}
+	now      func() time.Time
+}
+
+var errNoSlot = errors.New("no read slot came free")
+
+// acquire waits up to slotWait for this account's one read and then for one
+// of the process's slots. Both are let go by release.
+func (v *viewer) acquire(ctx context.Context, clientID string) (release func(), err error) {
+	timer := time.NewTimer(v.slotWait)
+	defer timer.Stop()
+	for {
+		v.readMu.Lock()
+		busy, taken := v.reading[clientID]
+		if !taken {
+			v.reading[clientID] = make(chan struct{})
+		}
+		v.readMu.Unlock()
+		if !taken {
+			break
+		}
+		select {
+		case <-busy:
+		case <-timer.C:
+			return nil, errNoSlot
+		case <-ctx.Done():
+			return nil, errViewTimeout
+		}
+	}
+	leaveAccount := func() {
+		v.readMu.Lock()
+		close(v.reading[clientID])
+		delete(v.reading, clientID)
+		v.readMu.Unlock()
+	}
+	select {
+	case v.slots <- struct{}{}:
+		return func() { <-v.slots; leaveAccount() }, nil
+	case <-timer.C:
+		leaveAccount()
+		return nil, errNoSlot
+	case <-ctx.Done():
+		leaveAccount()
+		return nil, errViewTimeout
+	}
 }
 
 // registerViewerRoutes adds the viewer's pages to mux. Any method but GET
@@ -86,8 +136,10 @@ func newAppViewer(a *App) *viewer {
 			})
 			return key, found, err
 		},
-		slots: make(chan struct{}, viewerReadSlots),
-		now:   time.Now,
+		slots:    make(chan struct{}, viewerReadSlots),
+		slotWait: viewerSlotWait,
+		reading:  map[string]chan struct{}{},
+		now:      time.Now,
 	}
 	if a.dynamo != nil {
 		v.summary = a.dynamo.SyncSummary
@@ -221,19 +273,12 @@ func (v *viewer) handleKind(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), viewerReadTimeout)
 	defer cancel()
-	timer := time.NewTimer(viewerSlotWait)
-	select {
-	case v.slots <- struct{}{}:
-		timer.Stop()
-		defer func() { <-v.slots }()
-	case <-timer.C:
-		v.unavailable(w, k, clientID, errors.New("no read slot came free"))
-		return
-	case <-ctx.Done():
-		timer.Stop()
-		v.unavailable(w, k, clientID, errViewTimeout)
+	release, err := v.acquire(ctx, clientID)
+	if err != nil {
+		v.unavailable(w, k, clientID, err)
 		return
 	}
+	defer release()
 
 	key, found, err := v.key(xid)
 	if errors.Is(err, errNoUser) {

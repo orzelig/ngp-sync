@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -616,5 +617,66 @@ func TestViewerWording(t *testing.T) {
 	}
 	if _, err := os.Stat("../docs/adr/0013-the-web-viewer-reads-the-sync-table-inside-identity.md"); err != nil {
 		t.Error(err)
+	}
+}
+
+// One account holds at most one read slot, so it cannot take both; another
+// account still gets the second. A cancelled wait answers at once.
+func TestViewerOneSlotPerAccount(t *testing.T) {
+	v := &viewer{
+		slots:    make(chan struct{}, viewerReadSlots),
+		slotWait: 50 * time.Millisecond,
+		reading:  map[string]chan struct{}{},
+	}
+	ctx := context.Background()
+	relA, err := v.acquire(ctx, "a")
+	if err != nil {
+		t.Fatalf("first read for a: %v", err)
+	}
+	if _, err := v.acquire(ctx, "a"); err != errNoSlot {
+		t.Fatalf("second read for a while the first runs: %v, want errNoSlot", err)
+	}
+	if len(v.slots) != 1 {
+		t.Fatalf("a holds %d process slots, want 1", len(v.slots))
+	}
+	relB, err := v.acquire(ctx, "b")
+	if err != nil {
+		t.Fatalf("read for b while a reads: %v", err)
+	}
+	if _, err := v.acquire(ctx, "c"); err != errNoSlot {
+		t.Fatalf("third account with both slots taken: %v, want errNoSlot", err)
+	}
+	if _, taken := v.reading["c"]; taken {
+		t.Fatal("c still marked reading after it gave up")
+	}
+
+	// a's second read waits for its first to end, then runs.
+	done := make(chan error, 1)
+	go func() {
+		rel, err := v.acquire(ctx, "a")
+		if err == nil {
+			rel()
+		}
+		done <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	relA()
+	if err := <-done; err != nil {
+		t.Fatalf("a after its first read ended: %v", err)
+	}
+
+	relA2, err := v.acquire(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := v.acquire(cctx, "a"); err != errViewTimeout {
+		t.Fatalf("cancelled wait: %v, want errViewTimeout", err)
+	}
+	relA2()
+	relB()
+	if len(v.slots) != 0 || len(v.reading) != 0 {
+		t.Fatalf("after release: %d slots, %d accounts reading", len(v.slots), len(v.reading))
 	}
 }
