@@ -59,27 +59,59 @@ them, and this record keeps them.
   go-sync stores and never applies, and the rows stay until they expire after
   14 days. So the history page reads the account's directives (at most 5,000;
   a deleted one is still applied if it still holds its content) and hides
-  every visit they cover: by global ID (the visit time), by time range, and by
-  URL up to a time, with Chromium's meaning. A URL directive is matched
-  against every redirect entry of a visit, however many there are and however
-  long the URL. A directive is kept whole, with every visit id and its URL
-  uncut, and charged to the view's 16 MB budget, so a cut directive never
-  hides less than the devices did. Directives are opened only to filter and
-  are never shown. One that does not open hides nothing and is counted. Over
-  5,000 directives, or past the budget, the page answers 503, never a page
-  that might show deleted history.
-- **What the history page cannot hide.** A device that processes a directive
-  deletes it, and a deletion reaches go-sync without the directive's content:
-  go-sync removes a deleted client-tagged row, or keeps it with the type's
-  empty specifics. From then on the viewer has nothing to match, and the
-  visits that directive deleted show again on the history page until they
-  expire, up to 14 days after they were written. So the page matches what the
-  devices show only until a second device has processed the directive. This
-  was read from go-sync's patches here, not from go-sync's source at
-  `GO_SYNC_REF`. The viewer cannot close it alone: it needs go-sync to apply
-  directives itself (deleting the covered history rows) or to keep a deleted
-  directive's content, a change under `gosync/` and Or's to decide. Until
-  then, Or accepts the gap or the history page is held back.
+  every visit they cover, with Chromium's meaning
+  (`components/history/core/browser/sync/delete_directive_handler.cc` and
+  `HistoryBackend::ExpireHistoryForTimes` in `history_backend.cc`). A synced
+  history row is one visible visit: its last redirect entry, at the row's one
+  visit time (`history_sync_bridge.cc:173`).
+  - **Global ID.** Within the directive's range, `start_time_usec` to
+    `end_time_usec` with both ends inclusive (`delete_directive_handler.cc:262-265`),
+    the viewer takes the final URL of each history row whose visit time is
+    one of its `global_id`s. It then hides every history row in that range
+    whose final URL is one of those. A `global_id` outside the range hides
+    nothing. Those rows can be anywhere in the history, so while a global-ID
+    directive is in the table the history page reads the account's history
+    once more (at most 10,000 rows, matched by a SHA-256 of the whole URL).
+    Over 10,000 it answers 503.
+  - **Time range.** Every visit from `start_time_usec` to `end_time_usec`,
+    both ends inclusive.
+  - **URL.** Visits to the URL at or before `end_time_usec`. The URL is
+    matched against every redirect entry of a visit, however many there are
+    and however long the URL.
+  - **Ignored as Chromium ignores them:** a global-ID directive with no
+    `global_id`, or without both `start_time_usec` and `end_time_usec`
+    (`delete_directive_handler.cc:243-247`); a time range unless
+    `start_time_usec < end_time_usec` (:320-323); a URL directive without
+    `end_time_usec` (:368).
+  - **`app_id` is not read.** A time-range or URL directive is applied to
+    every app's visits, which can only hide more than the devices do.
+
+  A directive is kept whole, with every visit id and its URL uncut, and
+  charged to the view's 16 MB budget, so a cut directive never hides less
+  than the devices did. Directives are opened only to filter and are never
+  shown. One that does not open hides nothing and is counted. Over 5,000
+  directives, or past the budget, the page answers 503, never a page that
+  might show deleted history.
+- **What the history page cannot hide.** Every device processes all its
+  stored directives at each start, its own included, and then deletes them.
+  Chromium's `DeleteDirectiveHandler` runs them in `MergeDataAndStartSyncing`
+  with `DROP_AFTER_PROCESSING` (`delete_directive_handler.cc:481-487`), then
+  sends `ACTION_DELETE` (:560-564). A device's own directives are in that
+  store too: `syncable_service_based_bridge.cc:167` keeps each local change,
+  and :516-540 hands the whole store over at start. A deletion commit carries
+  only the type's empty default field (`commit_contribution_impl.cc:308-310`),
+  and go-sync's `UpdateSyncEntity` writes `Specifics` from the commit
+  unconditionally (`datastore/sync_entity.go`, its update expression), so the
+  row keeps only that empty field. So the page matches what the devices show
+  only until any of the account's devices restarts, the one that cleared the
+  history included. After that the viewer has nothing to match, and the
+  history the directive covered shows again until those rows expire, 14 days
+  after they were written (`HistoryExpirationIntervalSecs`, which applies to
+  history and directive rows). This was read from go-sync's source at
+  `GO_SYNC_REF` and Chromium 156's. The viewer cannot close it alone: it needs
+  go-sync to apply directives itself (deleting the covered history rows) or
+  to keep a deleted directive's content, a change under `gosync/` and Or's to
+  decide. Until then, Or accepts the gap or the history page is held back.
 - **Once an account's vault entry is marked sealed, a row without the magic
   could not be shown**, as go-sync's own response guard refuses it (ADR 0012).
   Before the mark, such a row is read as it is.
@@ -152,7 +184,8 @@ them, and this record keeps them.
 - A fifth kind is wanted on the web, passwords especially. That is Or's call,
   and it changes `site/privacy.html` in the same pull request.
 - Accounts outgrow the caps: many more than 5,000 bookmarks or history delete
-  directives, a real account that goes past the 16 MB budget, or a read that
+  directives, more than 10,000 history rows while a global-ID directive is in
+  the table, a real account that goes past the 16 MB budget, or a read that
   no longer fits in 20 seconds.
 - go-sync starts applying history delete directives on the server, or keeps
   a deleted directive's content, or Chromium changes how it deletes synced

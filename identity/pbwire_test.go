@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"os"
@@ -92,7 +93,8 @@ func TestWireDecoders(t *testing.T) {
 	}
 
 	h, err := decodeHistory(historyFixture, nil)
-	if err != nil || !reflect.DeepEqual(h, historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last"}) {
+	if err != nil || !reflect.DeepEqual(h, historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last",
+		FinalURL: sha256.Sum256([]byte("https://last.example/"))}) {
 		t.Fatalf("history: %+v %v", h, err)
 	}
 	// Every redirect entry's url is asked about, as the row holds it; the
@@ -282,9 +284,21 @@ func TestWireDeleteDirective(t *testing.T) {
 		pbMsg(2, pbVar(1, 100), pbVar(2, 200)),
 		pbMsg(3, pbStr(1, "https://u.example/"), pbVar(2, 300)),
 	))
-	if err != nil || !reflect.DeepEqual(d.GlobalIDs, []int64{11, 12, 13}) || !d.HasRange || d.RangeStart != 100 || d.RangeEnd != 200 ||
+	if err != nil || !reflect.DeepEqual(d.GlobalIDs, []int64{11, 12, 13}) || !d.GIDHasRange || d.GIDStart != 1 || d.GIDEnd != 2 ||
+		!d.HasRange || d.RangeStart != 100 || d.RangeEnd != 200 ||
 		!d.HasURL || d.URL != "https://u.example/" || !d.URLHasEnd || d.URLEnd != 300 {
 		t.Fatalf("directive: %+v %v", d, err)
+	}
+	// GlobalIdDirective's start_time_usec 2 and end_time_usec 3: both or no range.
+	if d, _ := decodeDeleteDirective(pbMsg(1, pbVar(1, 11), pbVar(3, 2))); d.GIDHasRange || len(d.GlobalIDs) != 1 {
+		t.Fatalf("a global-ID range with one end: %+v", d)
+	}
+	if _, err := decodeDeleteDirective(pbMsg(1, pbStr(2, "x"))); err == nil {
+		t.Fatal("a global-ID start time that is not a varint parsed")
+	}
+	// UrlDirective without end_time_usec.
+	if d, _ := decodeDeleteDirective(pbMsg(3, pbStr(1, "https://u.example/"))); !d.HasURL || d.URLHasEnd {
+		t.Fatalf("a URL directive with no end: %+v", d)
 	}
 	if d, _ := decodeDeleteDirective(pbMsg(2, pbVar(2, 200))); d.HasRange {
 		t.Fatal("a range with one end")

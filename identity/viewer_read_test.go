@@ -614,15 +614,15 @@ func TestReadTabsHeaderNotShown(t *testing.T) {
 // --- History delete directives ----------------------------------------------
 
 // history_delete_directive_specifics.proto, in EntitySpecifics field 150251:
-// global_id_directive 1 (global_id 1), time_range_directive 2
-// (start_time_usec 1, end_time_usec 2), url_directive 3 (url 1,
-// end_time_usec 2).
-func globalIDDirective(visits ...time.Time) []byte {
+// global_id_directive 1 (global_id 1, start_time_usec 2, end_time_usec 3),
+// time_range_directive 2 (start_time_usec 1, end_time_usec 2), url_directive
+// 3 (url 1, end_time_usec 2).
+func globalIDDirective(from, to time.Time, visits ...time.Time) []byte {
 	var ids []byte
 	for _, v := range visits {
 		ids = append(ids, pbVar(1, uint64(v.UnixMicro()+windowsEpochDelta))...)
 	}
-	return pbMsg(150251, pbMsg(1, ids))
+	return pbMsg(150251, pbMsg(1, ids, pbVar(2, uint64(from.UnixMicro())), pbVar(3, uint64(to.UnixMicro()))))
 }
 
 func rangeDirective(from, to time.Time) []byte {
@@ -660,18 +660,32 @@ func TestReadHistoryDeleteDirectives(t *testing.T) {
 		hidden     int
 	}{
 		{"none", nil, nil, []string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
-		{"global ids", map[string][]byte{"d": globalIDDirective(visit(1), visit(4))}, nil,
+		{"global ids", map[string][]byte{"d": globalIDDirective(visit(0), visit(5), visit(1), visit(4))}, nil,
 			[]string{"Visit 0", "Visit 2", "Visit 3", "Visit 5"}, 0},
+		{"global ids, the range's ends inclusive", map[string][]byte{"d": globalIDDirective(visit(1), visit(4), visit(1), visit(4))}, nil,
+			[]string{"Visit 0", "Visit 2", "Visit 3", "Visit 5"}, 0},
+		{"a global id outside its directive's range hides nothing",
+			map[string][]byte{"d": globalIDDirective(visit(2), visit(3), visit(1), visit(4))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+		{"a global-ID directive without both ends is not applied",
+			map[string][]byte{"d": pbMsg(150251, pbMsg(1, pbVar(1, uint64(visit(1).UnixMicro()+windowsEpochDelta)), pbVar(2, 0)))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
 		{"time range, both ends inclusive", map[string][]byte{"d": rangeDirective(visit(2), visit(3))}, nil,
 			[]string{"Visit 0", "Visit 1", "Visit 4", "Visit 5"}, 0},
+		{"a time range whose start is not before its end is not applied",
+			map[string][]byte{"d1": rangeDirective(visit(2), visit(2)), "d2": rangeDirective(visit(4), visit(3))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
+		{"a URL directive without its end time is not applied",
+			map[string][]byte{"d": pbMsg(150251, pbMsg(3, pbStr(1, "https://v0.example/")))}, nil,
+			[]string{"Visit 0", "Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
 		{"url up to a time", map[string][]byte{
 			"d1": urlDirective("https://v0.example/", visit(0)),       // the visit is at the end time: deleted
 			"d2": urlDirective("https://v5.example/", visit(4)),       // the visit is after it: kept
 			"d3": urlDirective("https://redirect.example/", visit(1)), // an earlier redirect entry's url
 		}, nil, []string{"Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
 		{"clear all", map[string][]byte{"d": rangeDirective(time.UnixMicro(0), at.Add(24*time.Hour))}, nil, nil, 0},
-		{"a directive the client deleted after applying it still applies",
-			map[string][]byte{"d": globalIDDirective(visit(0))}, map[string]map[string]any{"d": del},
+		{"a deleted directive that still holds its content applies",
+			map[string][]byte{"d": globalIDDirective(visit(0), visit(0), visit(0))}, map[string]map[string]any{"d": del},
 			[]string{"Visit 1", "Visit 2", "Visit 3", "Visit 4", "Visit 5"}, 0},
 		{"a directive that does not open hides nothing and is counted",
 			map[string][]byte{"bad": []byte("not specifics"), "gone": []byte("not specifics either")},
@@ -701,10 +715,70 @@ func TestReadHistoryDeleteDirectives(t *testing.T) {
 	s, r := readerFor(t)
 	seed(s)
 	for i := range viewDirectiveCap + 1 {
-		s.put(readerCID, fmt.Sprintf("d%05d", i), 150251, int64(i), globalIDDirective(visit(0)), nil)
+		s.put(readerCID, fmt.Sprintf("d%05d", i), 150251, int64(i), globalIDDirective(visit(0), visit(0), visit(0)), nil)
 	}
 	if _, err := r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewDirectives) {
 		t.Fatalf("over the directive cap: %v", err)
+	}
+}
+
+// R: a global-ID directive with Chromium's meaning (ExpireHistoryForTimes):
+// within its range, the URLs of the visits it lists, then every visit in the
+// range to one of those URLs, wherever in the history its rows are.
+func TestReadHistoryGlobalIDByURL(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	visit := func(i int) time.Time { return at.Add(time.Duration(i) * time.Hour) }
+	s, r := readerFor(t)
+	// The listed visit (A) is the oldest row, on page 2; the unlisted visit to
+	// the same URL (B) is the newest, on page 1. Every row's first redirect
+	// entry is https://redirect.example/ (historySpec): only the final URL
+	// counts.
+	s.put(readerCID, "a", 963985, 1, historySpec(visit(1).UnixMicro(), "A", "https://same.example/"), nil)
+	for i := range 250 {
+		s.put(readerCID, fmt.Sprintf("f%03d", i), 963985, int64(10+i),
+			historySpec(visit(20).UnixMicro()+int64(i), fmt.Sprintf("Filler %d", i), fmt.Sprintf("https://f%d.example/", i)), nil)
+	}
+	s.put(readerCID, "b", 963985, 1000, historySpec(visit(2).UnixMicro(), "B", "https://same.example/"), nil)
+	s.put(readerCID, "c", 963985, 1001, historySpec(visit(6).UnixMicro(), "C", "https://same.example/"), nil) // outside the range
+	s.put(readerCID, "d", 963985, 1002, historySpec(visit(3).UnixMicro(), "D", "https://other.example/"), nil)
+	s.put(readerCID, "dir", 150251, 2000, globalIDDirective(visit(0), visit(4), visit(1)), nil)
+
+	shown := map[string]bool{}
+	var after *rowKey
+	for {
+		p := readOK(t, r, kindHistory, nil, after, 1)
+		for _, x := range texts(p) {
+			shown[strings.Split(x, "|")[1]] = true
+		}
+		if p.Next == "" {
+			break
+		}
+		k, err := decodeAfter(strings.TrimPrefix(p.Next, "after="))
+		if err != nil {
+			t.Fatal(err)
+		}
+		after = &k
+	}
+	if shown["A"] || shown["B"] || !shown["C"] || !shown["D"] || len(shown) != 252 {
+		t.Fatalf("A %v B %v C %v D %v, %d shown", shown["A"], shown["B"], shown["C"], shown["D"], len(shown))
+	}
+}
+
+// R: the history read that finds a global-ID directive's URLs is capped. Past
+// the cap the page is the 503 page; with no global-ID directive it is not read.
+func TestReadHistoryGlobalIDScanCap(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s, r := readerFor(t)
+	for i := range viewHistoryScanCap + 1 {
+		s.put(readerCID, fmt.Sprintf("h%05d", i), 963985, int64(i), historySpec(at.UnixMicro()+int64(i), "V", "https://v.example/"), nil)
+	}
+	s.put(readerCID, "dir", 150251, 1, rangeDirective(at.Add(-time.Hour), at.Add(-time.Minute)), nil)
+	if p := readOK(t, r, kindHistory, nil, nil, 1); len(texts(p)) != viewPageSize {
+		t.Fatalf("no global-ID directive: %d shown", len(texts(p)))
+	}
+	s.put(readerCID, "dir2", 150251, 2, globalIDDirective(at, at, at), nil)
+	if _, err := r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewHistoryScan) {
+		t.Fatalf("over the history scan cap: %v", err)
 	}
 }
 
@@ -743,7 +817,7 @@ func TestReadHistoryDeleteDirectivesUncut(t *testing.T) {
 			ids = binary.AppendUvarint(ids, uint64(i+1))
 		}
 		ids = binary.AppendUvarint(ids, uint64(last.UnixMicro()+windowsEpochDelta))
-		return pbMsg(150251, pbMsg(1, pbBytes(1, ids)))
+		return pbMsg(150251, pbMsg(1, pbBytes(1, ids), pbVar(2, 0), pbVar(3, uint64(visit(5).UnixMicro()))))
 	}
 	shown := func(p kindPage) []string {
 		var out []string
@@ -784,11 +858,12 @@ func TestReadHistoryDeleteDirectivesUncut(t *testing.T) {
 }
 
 // R: what the viewer cannot hide (ADR 0013, "What the history page cannot
-// hide"). A device that processes a directive deletes it, and a deletion
-// reaches go-sync without the directive's content (it removes the row, or
-// keeps it with the type's empty specifics). The viewer then has nothing to
-// match, so the visit shows again until it expires; this pins that such a
-// row is neither an error nor counted.
+// hide"). Each device processes its stored directives at every start and
+// then deletes them; the deletion commit carries only the type's empty field
+// (commit_contribution_impl.cc), and go-sync's UpdateSyncEntity writes that
+// over the row's Specifics. The viewer then has nothing to match, so the
+// visit shows again until it expires; this pins that such a row is neither
+// an error nor counted.
 func TestReadHistoryDeletedDirectiveWithoutContent(t *testing.T) {
 	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	s, r := readerFor(t)

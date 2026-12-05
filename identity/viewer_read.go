@@ -22,17 +22,20 @@ import (
 )
 
 const (
-	viewPageSize      = 200  // items to a page
-	viewBatchSize     = 100  // keys to a BatchGetItem
-	viewBatchRetries  = 3    // asks again for UnprocessedKeys
-	viewBookmarkCap   = 5000 // bookmark rows read per view
-	viewTabsCap       = 2000 // open-tab rows read per view
-	viewDirectiveCap  = 5000 // history delete directive rows read per history view
-	viewMaxIDLen      = 256
-	viewMaxFolderPath = 64
-	viewMaxHeading    = 512 // a folder heading's path, in bytes
-	viewIndexName     = "ClientIDDataTypeMtimeIndex"
-	windowsEpochDelta = 11644473600000000 // microseconds from 1601-01-01 to 1970-01-01
+	viewPageSize     = 200  // items to a page
+	viewBatchSize    = 100  // keys to a BatchGetItem
+	viewBatchRetries = 3    // asks again for UnprocessedKeys
+	viewBookmarkCap  = 5000 // bookmark rows read per view
+	viewTabsCap      = 2000 // open-tab rows read per view
+	viewDirectiveCap = 5000 // history delete directive rows read per history view
+	// viewHistoryScanCap is the history rows read, per history view, to find
+	// the URLs a global-ID delete directive names; read only while one exists.
+	viewHistoryScanCap = 10000
+	viewMaxIDLen       = 256
+	viewMaxFolderPath  = 64
+	viewMaxHeading     = 512 // a folder heading's path, in bytes
+	viewIndexName      = "ClientIDDataTypeMtimeIndex"
+	windowsEpochDelta  = 11644473600000000 // microseconds from 1601-01-01 to 1970-01-01
 
 	// viewBudgetBytes bounds what one view keeps of the rows it reads
 	// (decoded fields, headings, page entries), whatever the rows hold. A
@@ -74,7 +77,10 @@ var (
 	errViewTimeout    = errors.New("the read ran past its time limit")
 	errViewBudget     = errors.New("the read kept more than its budget")
 	errViewDirectives = errors.New("more history delete directives than the cap")
-	errBadAfter       = errors.New("bad after")
+	// errViewHistoryScan: more history rows than viewHistoryScanCap to find
+	// what a global-ID delete directive names.
+	errViewHistoryScan = errors.New("more history rows than the global-ID scan cap")
+	errBadAfter        = errors.New("bad after")
 )
 
 // viewBudget is what one view may still keep, in bytes (viewBudgetBytes).
@@ -529,11 +535,24 @@ func historyTime(windowsMicros int64) string {
 
 // historyDeletes is what the account's history delete directives deleted,
 // with Chromium's meaning (components/history/core/browser/sync/
-// delete_directive_handler.cc): visits by global ID (the visit time since
-// 1601), visits in a time range, and visits to a URL up to a time.
+// delete_directive_handler.cc, and HistoryBackend::ExpireHistoryForTimes in
+// history_backend.cc). A synced history row is one visible visit: its last
+// redirect entry, at the row's one visit time.
+//
+//   - A global-ID directive, within its range [start, end] (both ends
+//     inclusive), takes the URL of each visit whose time is one of its
+//     global_ids, then deletes every visit in the range to any of those URLs.
+//     A global_id outside the range finds nothing.
+//   - A time-range directive deletes every visit in [start, end].
+//   - A URL directive deletes the visits to its URL, any redirect entry's,
+//     at or before its end time.
+//
+// A directive Chromium would ignore is ignored (add). app_id is not read:
+// applying a directive to every app only hides more.
 type historyDeletes struct {
-	ids    map[int64]bool
-	ranges [][2]int64 // Unix microseconds, inclusive
+	gids   []*gidDelete
+	byID   map[int64][]*gidDelete // each global_id, to the directives naming it
+	ranges [][2]int64             // Unix microseconds, inclusive
 	// urls is each URL directive's whole URL and the latest end time of the
 	// directives naming it (Unix microseconds, inclusive).
 	urls map[string]int64
@@ -542,25 +561,55 @@ type historyDeletes struct {
 	hidden int
 }
 
-// urlAnyTime is a URL directive with no end time: every visit to the URL.
-const urlAnyTime = int64(1<<63 - 1)
+// gidDelete is one global-ID directive: its range, and once the account's
+// history has been read (resolveGlobalIDs), the URLs of the visits its
+// global_ids name, as SHA-256 of the whole URL.
+type gidDelete struct {
+	start, end int64 // Unix microseconds, inclusive
+	urls       map[[32]byte]bool
+}
 
+func newHistoryDeletes() *historyDeletes {
+	return &historyDeletes{byID: map[int64][]*gidDelete{}, urls: map[string]int64{}}
+}
+
+// add takes one directive, as Chromium's DeleteDirectiveHandler checks it: a
+// global-ID directive needs a global_id and both ends
+// (delete_directive_handler.cc:243-247), a time range needs start < end
+// (:320-323), and a URL directive needs its end time (:368).
 func (d *historyDeletes) add(dd deleteDirective) {
-	for _, id := range dd.GlobalIDs {
-		d.ids[id] = true
+	if len(dd.GlobalIDs) > 0 && dd.GIDHasRange {
+		g := &gidDelete{start: dd.GIDStart, end: dd.GIDEnd, urls: map[[32]byte]bool{}}
+		d.gids = append(d.gids, g)
+		for _, id := range dd.GlobalIDs {
+			if l := d.byID[id]; len(l) == 0 || l[len(l)-1] != g {
+				d.byID[id] = append(l, g)
+			}
+		}
 	}
-	if dd.HasRange && dd.RangeStart <= dd.RangeEnd {
+	if dd.HasRange && dd.RangeStart < dd.RangeEnd {
 		d.ranges = append(d.ranges, [2]int64{dd.RangeStart, dd.RangeEnd})
 	}
-	if dd.HasURL && dd.URL != "" {
-		end := urlAnyTime
-		if dd.URLHasEnd {
-			end = dd.URLEnd
-		}
-		if cur, ok := d.urls[dd.URL]; !ok || end > cur {
-			d.urls[dd.URL] = end
+	if dd.HasURL && dd.URL != "" && dd.URLHasEnd {
+		if cur, ok := d.urls[dd.URL]; !ok || dd.URLEnd > cur {
+			d.urls[dd.URL] = dd.URLEnd
 		}
 	}
+}
+
+// visit is ExpireHistoryForTimes' first pass for one history row: a row whose
+// visit time is one of a global-ID directive's ids, inside that directive's
+// range, gives the directive its final URL. It reports how many URLs it added.
+func (d *historyDeletes) visit(h historyFields) int {
+	added := 0
+	unix := h.VisitTime - windowsEpochDelta
+	for _, g := range d.byID[h.VisitTime] {
+		if unix >= g.start && unix <= g.end && !g.urls[h.FinalURL] {
+			g.urls[h.FinalURL] = true
+			added++
+		}
+	}
+	return added
 }
 
 // urlEnd is what decodeHistory asks of each redirect entry's url: the latest
@@ -572,10 +621,12 @@ func (d *historyDeletes) urlEnd(url []byte) (int64, bool) {
 
 // covers reports whether a history row was deleted by a directive.
 func (d *historyDeletes) covers(h historyFields) bool {
-	if d.ids[h.VisitTime] {
-		return true
-	}
 	unix := h.VisitTime - windowsEpochDelta
+	for _, g := range d.gids {
+		if unix >= g.start && unix <= g.end && g.urls[h.FinalURL] {
+			return true
+		}
+	}
 	for _, r := range d.ranges {
 		if unix >= r[0] && unix <= r[1] {
 			return true
@@ -587,14 +638,17 @@ func (d *historyDeletes) covers(h historyFields) bool {
 }
 
 // readDeletes reads every history delete directive of the account. A
-// directive marked deleted is still read: Chromium deletes a directive once
-// it has applied it, which does not bring the history back, and go-sync
-// never applied it. One that is deleted and no longer decodes is dropped
-// uncounted; one that is not deleted and does not open is counted. More
-// directives than viewDirectiveCap is an error: a page that might show
-// deleted history is not shown.
+// directive marked deleted is read too, but once a device has processed and
+// deleted it, go-sync holds only the type's empty field for it, so it hides
+// nothing and the history it covered shows again (ADR 0013, "What the
+// history page cannot hide"). One that is deleted and does not decode is
+// dropped uncounted; one that is not deleted and does not open is counted.
+// More directives than viewDirectiveCap is an error: a page that might show
+// deleted history is not shown. With a global-ID directive among them, the
+// account's history is read once more to find the URLs it names
+// (resolveGlobalIDs).
 func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *viewBudget) (*historyDeletes, error) {
-	d := &historyDeletes{ids: map[int64]bool{}, urls: map[string]int64{}}
+	d := newHistoryDeletes()
 	keep := func(row syncRow) bool { return row.DataType == kindDirectives.dataType }
 	over, err := r.eachRow(ctx, op.clientID, kindDirectives, viewDirectiveCap, keep, func(row syncRow) error {
 		inner, ok := kindSpecifics(op, kindDirectives, row)
@@ -624,7 +678,42 @@ func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *view
 	if over {
 		return nil, errViewDirectives
 	}
+	if err := r.resolveGlobalIDs(ctx, op, d, budget); err != nil {
+		return nil, err
+	}
 	return d, nil
+}
+
+// resolveGlobalIDs is ExpireHistoryForTimes' first pass, over the account's
+// whole history: the visits a global-ID directive names may be on any page,
+// and the visits it then deletes on another. It reads only when there is a
+// global-ID directive. More history rows than viewHistoryScanCap is an
+// error, so the 503 page: a page that might show deleted history is not
+// shown. A row that does not open or decode names nothing here; it is
+// counted on its own page.
+func (r *syncReader) resolveGlobalIDs(ctx context.Context, op rowOpener, d *historyDeletes, budget *viewBudget) error {
+	if len(d.gids) == 0 {
+		return nil
+	}
+	keep := func(row syncRow) bool { return row.DataType == kindHistory.dataType && !row.Deleted }
+	over, err := r.eachRow(ctx, op.clientID, kindHistory, viewHistoryScanCap, keep, func(row syncRow) error {
+		inner, ok := kindSpecifics(op, kindHistory, row)
+		if !ok {
+			return nil
+		}
+		h, ok := decodeHistoryOK(inner, nil)
+		if !ok || !h.HasEntry {
+			return nil
+		}
+		return budget.take(viewEntryCost * d.visit(h))
+	})
+	if err != nil {
+		return err
+	}
+	if over {
+		return errViewHistoryScan
+	}
+	return nil
 }
 
 func (r *syncReader) readHistory(ctx context.Context, op rowOpener, after *rowKey, now time.Time, budget *viewBudget) (kindPage, error) {
@@ -723,7 +812,7 @@ func (r *syncReader) eachRow(ctx context.Context, clientID string, k *viewKind, 
 	if err != nil {
 		return false, err
 	}
-	if over && k == kindDirectives {
+	if over && (k == kindDirectives || k == kindHistory) {
 		return true, nil // the history page is not shown at all: read no row
 	}
 	for i := 0; i < len(keys); i += viewBatchSize {

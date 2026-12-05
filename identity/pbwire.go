@@ -10,6 +10,7 @@ package main
 // bytes, a field number of 0 or a length past the end, and never panics.
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"unicode/utf8"
@@ -289,6 +290,10 @@ type historyFields struct {
 	// latest end time of those directives (Unix microseconds, inclusive).
 	URLDeleted      bool
 	URLDeletedUntil int64
+	// FinalURL is the SHA-256 of the last redirect entry's url, whole and
+	// uncut: the URL of the row's visible visit, which a global-ID delete
+	// directive matches on (viewer_read.go, historyDeletes).
+	FinalURL [sha256.Size]byte
 }
 
 // decodeHistory reads a HistorySpecifics. urlEnd, when not nil, is asked
@@ -297,6 +302,7 @@ type historyFields struct {
 // directives naming it; nothing of the urls is kept but the last entry's.
 func decodeHistory(b []byte, urlEnd func(url []byte) (int64, bool)) (historyFields, error) {
 	var out historyFields
+	var finalRaw []byte
 	err := walkWire(b, func(f wireField) error {
 		switch f.num {
 		case 1:
@@ -309,10 +315,12 @@ func decodeHistory(b []byte, urlEnd func(url []byte) (int64, bool)) (historyFiel
 				return err
 			}
 			var url, title string
+			var raw []byte
 			if err := walkWire(d, func(e wireField) error {
 				switch e.num {
 				case 2: // RedirectEntry.url
-					raw, err := e.bytesField()
+					var err error
+					raw, err = e.bytesField()
 					if err != nil {
 						return err
 					}
@@ -332,9 +340,13 @@ func decodeHistory(b []byte, urlEnd func(url []byte) (int64, bool)) (historyFiel
 				return err
 			}
 			out.HasEntry, out.URL, out.Title = true, url, title
+			finalRaw = raw
 		}
 		return nil
 	})
+	if out.HasEntry {
+		out.FinalURL = sha256.Sum256(finalRaw)
+	}
 	return out, err
 }
 
@@ -508,13 +520,17 @@ func (t sessionTab) current() (tabNavigation, bool) {
 //
 //	global_id_directive = 1 (GlobalIdDirective): global_id = 1, repeated
 //	  int64, each a visit's time in microseconds since 1601, which is a
-//	  HistorySpecifics' visit_time_windows_epoch_micros
+//	  HistorySpecifics' visit_time_windows_epoch_micros; start_time_usec = 2
+//	  and end_time_usec = 3, microseconds since the Unix epoch, both inclusive
 //	time_range_directive = 2 (TimeRangeDirective): start_time_usec = 1 and
 //	  end_time_usec = 2, microseconds since the Unix epoch, both inclusive
+//	  (app_id = 3 is not read: applying a range to every app only hides more)
 //	url_directive = 3 (UrlDirective): url = 1, and end_time_usec = 2,
-//	  microseconds since the Unix epoch, inclusive
+//	  microseconds since the Unix epoch, inclusive (app_id = 3 is not read)
 type deleteDirective struct {
-	GlobalIDs []int64 // every one
+	GlobalIDs        []int64 // every one
+	GIDHasRange      bool    // the global-ID directive's start and end are both set
+	GIDStart, GIDEnd int64   // Unix microseconds, inclusive
 
 	HasRange             bool  // both ends set: Chromium ignores a range without both
 	RangeStart, RangeEnd int64 // Unix microseconds, inclusive
@@ -534,14 +550,26 @@ func decodeDeleteDirective(b []byte) (deleteDirective, error) {
 			if err != nil {
 				return err
 			}
-			return walkWire(d, func(g wireField) error {
-				if g.num != 1 { // GlobalIdDirective.global_id, packed or not
-					return nil
+			var hasStart, hasEnd bool
+			err = walkWire(d, func(g wireField) error {
+				var v uint64
+				var err error
+				switch g.num {
+				case 1: // GlobalIdDirective.global_id, packed or not
+					return g.repeatedVarints(func(v uint64) {
+						out.GlobalIDs = append(out.GlobalIDs, int64(v))
+					})
+				case 2: // GlobalIdDirective.start_time_usec
+					v, err = g.varintField()
+					out.GIDStart, hasStart = int64(v), true
+				case 3: // GlobalIdDirective.end_time_usec
+					v, err = g.varintField()
+					out.GIDEnd, hasEnd = int64(v), true
 				}
-				return g.repeatedVarints(func(v uint64) {
-					out.GlobalIDs = append(out.GlobalIDs, int64(v))
-				})
+				return err
 			})
+			out.GIDHasRange = hasStart && hasEnd
+			return err
 		case 2: // HistoryDeleteDirectiveSpecifics.time_range_directive
 			d, err := f.bytesField()
 			if err != nil {
