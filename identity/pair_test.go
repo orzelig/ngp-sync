@@ -65,23 +65,42 @@ func newTestApp(t *testing.T) *testEnv {
 	mux.HandleFunc("GET /login", app.handleLogin)
 	app.registerPairRoutes(mux)
 	app.registerDeviceLinkRoutes(mux)
+	app.registerWebSignInRoutes(mux)
 	return &testEnv{t: t, app: app, mux: mux}
 }
 
+// do serves req as the server does: through withSession, then the mux.
 func (e *testEnv) do(req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	e.mux.ServeHTTP(rec, req)
+	e.app.withSession(e.mux).ServeHTTP(rec, req)
 	return rec
 }
 
-// sessionCookie is the cookie an X login sets now: it expires sessionTTL later.
+// sessionCookie is the cookie of a web sign-in of the test user made now.
 func (e *testEnv) sessionCookie() *http.Cookie {
 	return e.sessionCookieAt(time.Now())
 }
 
-// sessionCookieAt is the cookie an X login at loginAt set.
+// sessionCookieAt is the cookie of a web sign-in of the test user whose X
+// login was at loginAt, last used today.
 func (e *testEnv) sessionCookieAt(loginAt time.Time) *http.Cookie {
-	return &http.Cookie{Name: sessionCookieName, Value: e.app.signSession(testXID, loginAt.Add(sessionTTL).Unix())}
+	c, _ := e.signInAs(testXID, loginAt, time.Now())
+	return c
+}
+
+// signInAs puts a web sign-in of xid straight into the store's memory (no
+// save, so it works while a test has broken the store's path) and returns its
+// cookie and key.
+func (e *testEnv) signInAs(xid string, loginAt, lastUsed time.Time) (*http.Cookie, string) {
+	e.t.Helper()
+	id := randHex(32)
+	key := hashToken(id)
+	at := loginAt.UTC().Truncate(time.Second)
+	s := e.app.store
+	s.mu.Lock()
+	s.Data.WebSignIns[key] = WebSignIn{XID: xid, LoginAt: at, LastUsed: utcDay(lastUsed), Label: "Chrome on macOS"}
+	s.mu.Unlock()
+	return &http.Cookie{Name: e.app.sessionCookieName(), Value: e.app.signSession(id, at.Unix())}, key
 }
 
 // postForm sends a signed-in (unless signedIn is false) form POST from origin.
@@ -487,7 +506,7 @@ func TestAddPhoneNeedsRecentLogin(t *testing.T) {
 	if got := e.codes(); len(got) != 0 {
 		t.Fatalf("a stale session minted %v", got)
 	}
-	// A 30-day cookie set 29 days ago is good for the account page, not for minting.
+	// A sign-in from 29 days ago is good for the account page, not for minting.
 	if rec := post(time.Now().Add(-29 * 24 * time.Hour)); rec.Code != http.StatusSeeOther || len(e.codes()) != 0 {
 		t.Errorf("old session: %d, codes %v", rec.Code, e.codes())
 	}

@@ -98,7 +98,7 @@ func (e *testEnv) seedDevices() (refresh, access string) {
 
 func sessionCleared(rec *httptest.ResponseRecorder) bool {
 	for _, c := range rec.Result().Cookies() {
-		if c.Name == sessionCookieName && c.MaxAge < 0 {
+		if (c.Name == webSessionCookiePlain || c.Name == webSessionCookieHost) && c.MaxAge < 0 {
 			return true
 		}
 	}
@@ -635,6 +635,41 @@ func TestAccountDeleteSaveFailureKeepsTheAccount(t *testing.T) {
 	}
 	if _, ok := e.app.store.GetUser(testXID); ok {
 		t.Error("retry left the user record")
+	}
+}
+
+// Deleting the account deletes every web sign-in of it, in the one save, and
+// a failed save keeps them all (ADR 0014).
+func TestAccountDeleteRemovesWebSignIns(t *testing.T) {
+	e := newTestApp(t)
+	e.withSyncAdmin(http.StatusOK)
+	c, _ := e.signInAs(testXID, time.Now(), time.Now())
+	e.signInAs(testXID, time.Now().Add(-time.Hour), time.Now())
+	_, otherKey := e.signInAs("other", time.Now(), time.Now())
+	path := e.app.store.path
+
+	e.app.store.path = filepath.Join(t.TempDir(), "missing", "identity.json")
+	if err := e.app.store.DeleteAccount(testXID); err == nil {
+		t.Fatal("DeleteAccount saved to a missing directory")
+	}
+	if n := len(e.app.store.ListWebSignIns(testXID)); n != 2 {
+		t.Errorf("%d web sign-ins after a failed save, want 2", n)
+	}
+
+	e.app.store.path = path
+	if rec := e.postAs("/account/delete", c, nil); rec.Code != http.StatusSeeOther {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	for key, rec := range e.fileSignIns() {
+		if rec["x_id"] == testXID {
+			t.Errorf("web sign-in %s of the deleted account is still in the file", key)
+		}
+	}
+	if _, ok := e.fileSignIns()[otherKey]; !ok {
+		t.Error("another account's web sign-in was deleted")
+	}
+	if rec := e.get("/account", c); !redirectsToLogin(rec) {
+		t.Errorf("the deleted account's cookie: %d", rec.Code)
 	}
 }
 

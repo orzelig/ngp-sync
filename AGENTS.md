@@ -88,6 +88,16 @@ It does not cover gosync, which needs DynamoDB and Redis:
   `bearerClaims`, so a deleted account's old cookies and tokens stay dead after
   the same person signs up again. No refresh or access token is issued for an
   X id with no user record or with a deletion in progress (`Store.BeginDelete`).
+- **A web sign-in is a server record, with one host-only cookie** (ADR 0014,
+  `identity/session.go`, `identity/websignin.go`). `__Host-ngp_session`
+  (`ngp_session` on plain http) carries only the sign-in ID and the login time,
+  signed. A cookie whose record is gone is signed out. `withSession` renews it
+  at most daily, and the login time never moves. Only `identity/session.go`
+  sets a cookie, and a test enforces it. A record holds no IP address and no
+  User-Agent, only a label from `browserLabel`'s fixed set: storing more
+  changes the privacy page's Web sign-ins bullet first. No other NGP host ever
+  receives the cookie: another surface hands off through
+  `id.ngp.one/login?next=`.
 - **The privacy page publishes the deletion marker**: what it holds (a hash of
   the account ID and the deletion time), its 90 days, that deletion happens
   at once, and that backups can keep deleted data at most 14 days. Changing any of these changes `site/privacy.html` in the same pull
