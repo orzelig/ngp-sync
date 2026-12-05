@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -704,6 +705,98 @@ func TestReadHistoryDeleteDirectives(t *testing.T) {
 	}
 	if _, err := r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewDirectives) {
 		t.Fatalf("over the directive cap: %v", err)
+	}
+}
+
+// R: a directive is matched whole. No redirect entry, visit id or URL is
+// left out because of a cap; a directive set that would keep more than the
+// view's budget is the 503 page, never a page that might show deleted history.
+func TestReadHistoryDeleteDirectivesUncut(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	visit := func(i int) time.Time { return at.Add(time.Duration(i) * time.Hour) }
+	longURL := "https://long.example/" + strings.Repeat("a", 2*viewMaxURL)
+	// A chain of 40 redirect entries; entry n has url https://hop<n>.example/.
+	chain := func(i int, last string, extra map[int]string) []byte {
+		b := pbVar(1, uint64(visit(i).UnixMicro()+windowsEpochDelta))
+		for n := range 40 {
+			u := fmt.Sprintf("https://hop%d-%d.example/", i, n)
+			if x, ok := extra[n]; ok {
+				u = x
+			}
+			if n == 39 {
+				u = last
+			}
+			b = append(b, pbMsg(3, pbStr(2, u), pbStr(3, fmt.Sprintf("Visit %d", i)))...)
+		}
+		return pbMsg(963985, b)
+	}
+	seed := func(s *dynStandIn) {
+		s.put(readerCID, "h0", 963985, 10, chain(0, "https://end0.example/", nil), nil)
+		s.put(readerCID, "h1", 963985, 11, chain(1, "https://end1.example/", map[int]string{38: longURL}), nil)
+		s.put(readerCID, "h2", 963985, 12, chain(2, longURL+"b", nil), nil)
+		s.put(readerCID, "h3", 963985, 13, historySpec(visit(3).UnixMicro(), "Visit 3", "https://v3.example/"), nil)
+		s.put(readerCID, "h4", 963985, 14, historySpec(visit(4).UnixMicro(), "Visit 4", "https://v4.example/"), nil)
+	}
+	many := func(n int, last time.Time) []byte {
+		ids := make([]byte, 0, 9*n)
+		for i := range n - 1 {
+			ids = binary.AppendUvarint(ids, uint64(i+1))
+		}
+		ids = binary.AppendUvarint(ids, uint64(last.UnixMicro()+windowsEpochDelta))
+		return pbMsg(150251, pbMsg(1, pbBytes(1, ids)))
+	}
+	shown := func(p kindPage) []string {
+		var out []string
+		for _, s := range texts(p) {
+			out = append(out, strings.Split(s, "|")[1])
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	s, r := readerFor(t)
+	seed(s)
+	s.put(readerCID, "d0", 150251, 100, urlDirective("https://hop0-35.example/", visit(0)), nil) // the 36th entry
+	s.put(readerCID, "d1", 150251, 101, urlDirective(longURL, visit(1)), nil)                    // a URL over viewMaxURL, at the 39th entry
+	s.put(readerCID, "d2", 150251, 102, urlDirective(longURL+"b", visit(2)), nil)                // the last entry, over viewMaxURL
+	s.put(readerCID, "d3", 150251, 103, many(10000, visit(3)), nil)                              // the 10,000th visit id
+	p := readOK(t, r, kindHistory, nil, nil, 1)
+	if got := shown(p); !reflect.DeepEqual(got, []string{"Visit 4"}) || p.Hidden != 0 {
+		t.Fatalf("uncut directives: shown %q hidden %d", got, p.Hidden)
+	}
+
+	// The cut URL prefix is no match: only the whole URL is.
+	s, r = readerFor(t)
+	seed(s)
+	s.put(readerCID, "d", 150251, 100, urlDirective(longURL[:viewMaxURL], visit(4)), nil)
+	if got := shown(readOK(t, r, kindHistory, nil, nil, 1)); len(got) != 5 {
+		t.Fatalf("a prefix of a long URL matched: %q", got)
+	}
+
+	// Over the budget: the 503 page.
+	s, r = readerFor(t)
+	seed(s)
+	r.budget = 1 << 20
+	s.put(readerCID, "d", 150251, 100, many((1<<20)/viewDirectiveIDCost+1, visit(3)), nil)
+	if _, err := r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now()); !errors.Is(err, errViewBudget) {
+		t.Fatalf("directives over the budget: %v", err)
+	}
+}
+
+// R: what the viewer cannot hide (ADR 0013, "What the history page cannot
+// hide"). A device that processes a directive deletes it, and a deletion
+// reaches go-sync without the directive's content (it removes the row, or
+// keeps it with the type's empty specifics). The viewer then has nothing to
+// match, so the visit shows again until it expires; this pins that such a
+// row is neither an error nor counted.
+func TestReadHistoryDeletedDirectiveWithoutContent(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s, r := readerFor(t)
+	s.put(readerCID, "h0", 963985, 10, historySpec(at.UnixMicro(), "Visit 0", "https://v0.example/"), nil)
+	s.put(readerCID, "d", 150251, 100, pbMsg(150251), map[string]any{"Deleted": map[string]bool{"BOOL": true}})
+	p := readOK(t, r, kindHistory, nil, nil, 1)
+	if got := texts(p); len(got) != 1 || p.Hidden != 0 {
+		t.Fatalf("emptied directive: %q hidden %d", got, p.Hidden)
 	}
 }
 

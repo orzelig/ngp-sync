@@ -91,10 +91,19 @@ func TestWireDecoders(t *testing.T) {
 		t.Fatalf("bookmark: %+v", b)
 	}
 
-	h, err := decodeHistory(historyFixture)
-	if err != nil || !reflect.DeepEqual(h, historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last",
-		URLs: []string{"https://first.example/", "https://last.example/"}}) {
+	h, err := decodeHistory(historyFixture, nil)
+	if err != nil || !reflect.DeepEqual(h, historyFields{VisitTime: 13350000000000000, HasEntry: true, URL: "https://last.example/", Title: "Last"}) {
 		t.Fatalf("history: %+v %v", h, err)
+	}
+	// Every redirect entry's url is asked about, as the row holds it; the
+	// latest end time of those that match is kept.
+	var asked []string
+	h, err = decodeHistory(historyFixture, func(u []byte) (int64, bool) {
+		asked = append(asked, string(u))
+		return map[string]int64{"https://first.example/": 7, "https://last.example/": 5}[string(u)], true
+	})
+	if err != nil || !reflect.DeepEqual(asked, []string{"https://first.example/", "https://last.example/"}) || !h.URLDeleted || h.URLDeletedUntil != 7 {
+		t.Fatalf("history url match: %+v %q %v", h, asked, err)
 	}
 
 	r, err := decodeReadingList(readingListFixture)
@@ -166,7 +175,7 @@ func TestWireNeverPanics(t *testing.T) {
 		for i := 0; i <= len(f); i++ {
 			p := f[:i]
 			_, _ = decodeBookmark(p)
-			_, _ = decodeHistory(p)
+			_, _ = decodeHistory(p, func([]byte) (int64, bool) { return 0, false })
 			_, _ = decodeReadingList(p)
 			_, _ = decodeSession(p)
 			_, _, _, _ = entitySpecifics(p, 32904)
@@ -253,13 +262,16 @@ func TestWireKeepsBounded(t *testing.T) {
 		t.Fatalf("header tabs: %d %v", len(sess.Header.Tabs), err)
 	}
 
-	ids := make([]byte, 0, 2*viewMaxGlobalIDs)
-	for i := range 2 * viewMaxGlobalIDs {
+	// A delete directive is kept whole: every visit id, and its URL uncut
+	// (the view's budget bounds it instead, viewer_read.go readDeletes).
+	ids := make([]byte, 0, 3*10000)
+	for i := range 10000 {
 		ids = binary.AppendUvarint(ids, uint64(i+1))
 	}
-	d, err := decodeDeleteDirective(pbMsg(1, pbBytes(1, ids)))
-	if err != nil || len(d.GlobalIDs) != viewMaxGlobalIDs {
-		t.Fatalf("directive ids: %d %v", len(d.GlobalIDs), err)
+	long := strings.Repeat("u", 3*viewMaxURL)
+	d, err := decodeDeleteDirective(cat(pbMsg(1, pbBytes(1, ids)), pbMsg(3, pbStr(1, long))))
+	if err != nil || len(d.GlobalIDs) != 10000 || d.GlobalIDs[9999] != 10000 || d.URL != long {
+		t.Fatalf("directive kept whole: %d %d %v", len(d.GlobalIDs), len(d.URL), err)
 	}
 }
 

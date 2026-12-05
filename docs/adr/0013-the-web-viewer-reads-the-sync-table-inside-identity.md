@@ -53,17 +53,33 @@ them, and this record keeps them.
   budget for what it keeps. A view that would go past it answers 503, never a
   partial page. A memory limit on the container is a deploy change, left to
   compose.
-- **The history page leaves out what the account's devices deleted.**
-  Chromium does not mark a history row deleted when someone clears history.
-  It syncs a history delete directive (data type 150251), which go-sync stores
-  and never applies, and the rows stay until they expire after 14 days. So the
-  history page reads the account's directives (at most 5,000, deleted ones
-  included, since a device deletes a directive once it has applied it) and
-  hides every visit they cover: by global ID (the visit time), by time range,
-  and by URL up to a time, with Chromium's meaning. Directives are opened only
-  to filter and are never shown. One that does not open hides nothing and is
-  counted. Over 5,000 directives the page answers 503, never a page that might
-  show deleted history.
+- **The history page leaves out what the directives still in the table
+  delete.** Chromium does not mark a history row deleted when someone clears
+  history. It syncs a history delete directive (data type 150251), which
+  go-sync stores and never applies, and the rows stay until they expire after
+  14 days. So the history page reads the account's directives (at most 5,000;
+  a deleted one is still applied if it still holds its content) and hides
+  every visit they cover: by global ID (the visit time), by time range, and by
+  URL up to a time, with Chromium's meaning. A URL directive is matched
+  against every redirect entry of a visit, however many there are and however
+  long the URL. A directive is kept whole, with every visit id and its URL
+  uncut, and charged to the view's 16 MB budget, so a cut directive never
+  hides less than the devices did. Directives are opened only to filter and
+  are never shown. One that does not open hides nothing and is counted. Over
+  5,000 directives, or past the budget, the page answers 503, never a page
+  that might show deleted history.
+- **What the history page cannot hide.** A device that processes a directive
+  deletes it, and a deletion reaches go-sync without the directive's content:
+  go-sync removes a deleted client-tagged row, or keeps it with the type's
+  empty specifics. From then on the viewer has nothing to match, and the
+  visits that directive deleted show again on the history page until they
+  expire, up to 14 days after they were written. So the page matches what the
+  devices show only until a second device has processed the directive. This
+  was read from go-sync's patches here, not from go-sync's source at
+  `GO_SYNC_REF`. The viewer cannot close it alone: it needs go-sync to apply
+  directives itself (deleting the covered history rows) or to keep a deleted
+  directive's content, a change under `gosync/` and Or's to decide. Until
+  then, Or accepts the gap or the history page is held back.
 - **Once an account's vault entry is marked sealed, a row without the magic
   could not be shown**, as go-sync's own response guard refuses it (ADR 0012).
   Before the mark, such a row is read as it is.
@@ -138,6 +154,8 @@ them, and this record keeps them.
 - Accounts outgrow the caps: many more than 5,000 bookmarks or history delete
   directives, a real account that goes past the 16 MB budget, or a read that
   no longer fits in 20 seconds.
-- go-sync starts applying history delete directives on the server, or
-  Chromium changes how it deletes synced history.
+- go-sync starts applying history delete directives on the server, or keeps
+  a deleted directive's content, or Chromium changes how it deletes synced
+  history. Either of the first two closes "What the history page cannot
+  hide".
 - A passkey-only account appears. Its viewer is #32.

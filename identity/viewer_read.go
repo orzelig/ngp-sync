@@ -39,6 +39,9 @@ const (
 	// view that would keep more answers 503, never a partial page.
 	viewBudgetBytes = 16 << 20
 	viewEntryCost   = 96 // a kept node, entry or map slot, besides its strings
+	// viewDirectiveIDCost is one delete directive's visit id: its slot in the
+	// slice it is decoded into and its slot in the map of deleted ids.
+	viewDirectiveIDCost = 48
 )
 
 // viewKind is one of the four kinds the viewer shows, or kindDirectives.
@@ -531,7 +534,9 @@ func historyTime(windowsMicros int64) string {
 type historyDeletes struct {
 	ids    map[int64]bool
 	ranges [][2]int64 // Unix microseconds, inclusive
-	urls   map[string][]int64
+	// urls is each URL directive's whole URL and the latest end time of the
+	// directives naming it (Unix microseconds, inclusive).
+	urls map[string]int64
 	// hidden counts the directives that could not be opened: they hide
 	// nothing and are counted on the history page.
 	hidden int
@@ -547,13 +552,22 @@ func (d *historyDeletes) add(dd deleteDirective) {
 	if dd.HasRange && dd.RangeStart <= dd.RangeEnd {
 		d.ranges = append(d.ranges, [2]int64{dd.RangeStart, dd.RangeEnd})
 	}
-	if dd.HasURL && dd.URL != "" && !textCut(dd.URL, viewMaxURL) {
+	if dd.HasURL && dd.URL != "" {
 		end := urlAnyTime
 		if dd.URLHasEnd {
 			end = dd.URLEnd
 		}
-		d.urls[dd.URL] = append(d.urls[dd.URL], end)
+		if cur, ok := d.urls[dd.URL]; !ok || end > cur {
+			d.urls[dd.URL] = end
+		}
 	}
+}
+
+// urlEnd is what decodeHistory asks of each redirect entry's url: the latest
+// end time of the URL directives naming it. The lookup does not copy url.
+func (d *historyDeletes) urlEnd(url []byte) (int64, bool) {
+	end, ok := d.urls[string(url)]
+	return end, ok
 }
 
 // covers reports whether a history row was deleted by a directive.
@@ -567,14 +581,9 @@ func (d *historyDeletes) covers(h historyFields) bool {
 			return true
 		}
 	}
-	for _, u := range h.URLs {
-		for _, end := range d.urls[u] {
-			if unix <= end {
-				return true
-			}
-		}
-	}
-	return false
+	// URL directives were matched against every redirect entry while the row
+	// was decoded (decodeHistory with urlEnd).
+	return h.URLDeleted && unix <= h.URLDeletedUntil
 }
 
 // readDeletes reads every history delete directive of the account. A
@@ -585,7 +594,7 @@ func (d *historyDeletes) covers(h historyFields) bool {
 // directives than viewDirectiveCap is an error: a page that might show
 // deleted history is not shown.
 func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *viewBudget) (*historyDeletes, error) {
-	d := &historyDeletes{ids: map[int64]bool{}, urls: map[string][]int64{}}
+	d := &historyDeletes{ids: map[int64]bool{}, urls: map[string]int64{}}
 	keep := func(row syncRow) bool { return row.DataType == kindDirectives.dataType }
 	over, err := r.eachRow(ctx, op.clientID, kindDirectives, viewDirectiveCap, keep, func(row syncRow) error {
 		inner, ok := kindSpecifics(op, kindDirectives, row)
@@ -601,8 +610,13 @@ func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *view
 			}
 			return nil
 		}
+		// A directive is kept whole, never cut: what it costs is charged
+		// first, and past the budget the page is the 503 page.
+		if err := budget.take(viewEntryCost + viewDirectiveIDCost*len(dd.GlobalIDs) + 2*len(dd.URL)); err != nil {
+			return err
+		}
 		d.add(dd)
-		return budget.take(viewEntryCost + 16*len(dd.GlobalIDs) + 2*len(dd.URL))
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -632,7 +646,7 @@ func (r *syncReader) readHistory(ctx context.Context, op rowOpener, after *rowKe
 		inner, ok := kindSpecifics(op, kindHistory, row)
 		var h historyFields
 		if ok {
-			h, ok = decodeHistoryOK(inner)
+			h, ok = decodeHistoryOK(inner, deletes.urlEnd)
 		}
 		if !ok || !h.HasEntry {
 			page.Hidden++
@@ -659,8 +673,8 @@ func (r *syncReader) readHistory(ctx context.Context, op rowOpener, after *rowKe
 	return page, nil
 }
 
-func decodeHistoryOK(b []byte) (historyFields, bool) {
-	h, err := decodeHistory(b)
+func decodeHistoryOK(b []byte, urlEnd func([]byte) (int64, bool)) (historyFields, bool) {
+	h, err := decodeHistory(b, urlEnd)
 	return h, err == nil
 }
 

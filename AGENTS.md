@@ -122,7 +122,11 @@ It does not cover gosync, which needs DynamoDB and Redis:
   (`identity/viewer*.go`, ADR 0013): bookmarks 32904, history 963985, open
   tabs 50119 and reading list 411028, plus history delete directives 150251,
   read only to leave deleted history off the history page and never shown.
-  What one view keeps is capped and budgeted (16 MB; past it, 503), so a
+  A directive is never cut: it is kept whole and budgeted, and matched
+  against every redirect entry. Once a device has processed and deleted a
+  directive its content is gone, and that history shows again (ADR 0013,
+  "What the history page cannot hide"); no text may say the page always
+  matches the devices. What one view keeps is capped and budgeted (16 MB; past it, 503), so a
   hostile row cannot make identity run out of memory. Once an account's
   vault entry is marked sealed, a row without the magic is not shown. It
   asks the vault in process with `Vault.Get`, after the sign-in check, never creates a data key, and never

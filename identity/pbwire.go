@@ -21,15 +21,15 @@ var errWire = errors.New("specifics do not parse")
 // takes items up to DynamoDB's 400 KB): a kept string is a copy of at most
 // its cap, so it never pins the row's bytes, and a cut one ends in "…", which
 // makes it longer than its cap (textCut). A bookmark's position, a session
-// header's tab list and a delete directive's visit ids have caps of their own.
+// header's tab list has a cap of its own. A history delete directive is kept
+// whole (its ids and URL), charged to the view's budget instead: a cut
+// directive would hide less than the devices did.
 const (
 	viewMaxTitle      = 1024 // a title, folder name or device name, in bytes
 	viewMaxURL        = 8192 // a URL, in bytes; a cut URL is never a link
 	viewMaxGUID       = 128  // a bookmark's guid or parent_guid; a longer one is kept as ""
 	viewMaxPosition   = 256  // a bookmark's custom_compressed_v1, in bytes
 	viewMaxHeaderTabs = 2000 // tab ids kept from one session header
-	viewMaxGlobalIDs  = 4096 // visit ids kept from one history delete directive
-	viewMaxRedirects  = 32   // redirect URLs kept from one history row
 )
 
 const textEllipsis = "…"
@@ -284,12 +284,18 @@ type historyFields struct {
 	HasEntry  bool   // at least one redirect_entries = 3
 	URL       string // the last redirect entry's url = 2
 	Title     string // the last redirect entry's title = 3
-	// URLs is every redirect entry's url (the first viewMaxRedirects), which
-	// a delete directive's URL is matched against.
-	URLs []string
+	// URLDeleted is set when a URL delete directive names one of the row's
+	// redirect entries' urls, whole and uncut; URLDeletedUntil is then the
+	// latest end time of those directives (Unix microseconds, inclusive).
+	URLDeleted      bool
+	URLDeletedUntil int64
 }
 
-func decodeHistory(b []byte) (historyFields, error) {
+// decodeHistory reads a HistorySpecifics. urlEnd, when not nil, is asked
+// about every redirect entry's url as the row holds it, however many entries
+// and however long the url, and answers the latest end time of the URL delete
+// directives naming it; nothing of the urls is kept but the last entry's.
+func decodeHistory(b []byte, urlEnd func(url []byte) (int64, bool)) (historyFields, error) {
 	var out historyFields
 	err := walkWire(b, func(f wireField) error {
 		switch f.num {
@@ -304,21 +310,28 @@ func decodeHistory(b []byte) (historyFields, error) {
 			}
 			var url, title string
 			if err := walkWire(d, func(e wireField) error {
-				var err error
 				switch e.num {
 				case 2: // RedirectEntry.url
-					url, err = e.textField(viewMaxURL)
+					raw, err := e.bytesField()
+					if err != nil {
+						return err
+					}
+					url = keepText(raw, viewMaxURL)
+					if urlEnd != nil {
+						if end, ok := urlEnd(raw); ok && (!out.URLDeleted || end > out.URLDeletedUntil) {
+							out.URLDeleted, out.URLDeletedUntil = true, end
+						}
+					}
 				case 3: // RedirectEntry.title
+					var err error
 					title, err = e.textField(viewMaxTitle)
+					return err
 				}
-				return err
+				return nil
 			}); err != nil {
 				return err
 			}
 			out.HasEntry, out.URL, out.Title = true, url, title
-			if len(out.URLs) < viewMaxRedirects {
-				out.URLs = append(out.URLs, url)
-			}
 		}
 		return nil
 	})
@@ -501,7 +514,7 @@ func (t sessionTab) current() (tabNavigation, bool) {
 //	url_directive = 3 (UrlDirective): url = 1, and end_time_usec = 2,
 //	  microseconds since the Unix epoch, inclusive
 type deleteDirective struct {
-	GlobalIDs []int64 // the first viewMaxGlobalIDs
+	GlobalIDs []int64 // every one
 
 	HasRange             bool  // both ends set: Chromium ignores a range without both
 	RangeStart, RangeEnd int64 // Unix microseconds, inclusive
@@ -526,9 +539,7 @@ func decodeDeleteDirective(b []byte) (deleteDirective, error) {
 					return nil
 				}
 				return g.repeatedVarints(func(v uint64) {
-					if len(out.GlobalIDs) < viewMaxGlobalIDs {
-						out.GlobalIDs = append(out.GlobalIDs, int64(v))
-					}
+					out.GlobalIDs = append(out.GlobalIDs, int64(v))
 				})
 			})
 		case 2: // HistoryDeleteDirectiveSpecifics.time_range_directive
@@ -561,9 +572,10 @@ func decodeDeleteDirective(b []byte) (deleteDirective, error) {
 				var v uint64
 				var err error
 				switch u.num {
-				case 1: // UrlDirective.url
-					out.URL, err = u.textField(viewMaxURL)
-					out.HasURL = true
+				case 1: // UrlDirective.url, kept whole: it is matched, never shown
+					var raw []byte
+					raw, err = u.bytesField()
+					out.URL, out.HasURL = string(raw), true
 				case 2: // UrlDirective.end_time_usec
 					v, err = u.varintField()
 					out.URLEnd, out.URLHasEnd = int64(v), true
