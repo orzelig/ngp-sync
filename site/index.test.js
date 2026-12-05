@@ -500,13 +500,51 @@ test('terms-previous.html: the baseline Terms plus one notice', () => {
   assert.equal(sha, PREVIOUS_TERMS_SHA256);
 });
 
-test('legal pages: effective dates are 14 days apart, and the archive names the Terms date', () => {
-  const privacy = effective(read('privacy.html'));
+// The Terms date is pinned on its own; the Privacy date moves with a revision
+// that is not material: the merge day, with no What changed note (ADR 0009).
+test('legal pages: the Terms date is pinned, and the archive names it', () => {
   const terms = effective(read('terms.html'));
-  assert.equal(terms - privacy, 14 * 24 * 60 * 60 * 1000);
+  assert.equal(terms, parseDate('December 16, 2026'));
   const m = read('terms-previous.html').match(PREVIOUS_NOTICE)[0].match(/take effect on ([^.]+)\./);
   assert.ok(m, 'the notice names a date');
   assert.equal(parseDate(m[1]), terms);
+});
+
+test('privacy.html: a valid Effective date no earlier than December 2, 2026, and no What changed note', () => {
+  const src = read('privacy.html');
+  assert.ok(effective(src) >= parseDate('December 2, 2026'));
+  assert.doesNotMatch(src, /what-changed/);
+});
+
+// Delete my account (ngp-sync#24, ADR 0008): the approved sentences, word for
+// word, in Retention and deletion and in Your choices.
+const DELETE_RETENTION = [
+  'To delete your account and synced data, use Delete my account on your account page, or contact us (below) and we’ll delete both.',
+  'When you delete your account, we delete your account record, your linked devices and sign-ins, and your synced data from our servers at once.',
+  'For up to 90 days we keep a deletion marker that holds only a one-way hash of your account ID and the time of deletion, so that old sign-ins can’t upload your data again; then it is removed.',
+  'If we keep backups of our servers, deleted data can stay in them until they expire, at most 14 days later.',
+];
+
+test('privacy.html: Delete my account in Retention and deletion, in order', () => {
+  const retention = sections(read('privacy.html')).find((s) => s.heading === 'Retention and deletion');
+  assert.ok(retention, 'the page has Retention and deletion');
+  let at = -1;
+  for (const sentence of DELETE_RETENTION) {
+    const i = retention.body.indexOf(sentence);
+    assert.ok(i > at, `"${sentence.slice(0, 50)}…" follows the sentence before it`);
+    at = i;
+  }
+  assert.ok(retention.body.indexOf('Turning off NGP sync') > at, 'the backups sentence comes before Turning off NGP sync');
+  assert.ok(!retention.body.includes('To delete your account and synced data, contact us'), 'the old sentence is gone');
+});
+
+test('privacy.html: Delete my account in Your choices', () => {
+  const src = read('privacy.html');
+  const choices = sections(src).find((s) => s.heading === 'Your choices');
+  assert.ok(choices.body.includes(
+    'You can delete your account and synced data at any time on your account page, or ask us to.',
+  ));
+  assert.ok(!mainText(src).includes('You can ask us to delete your account and synced data at any time.'));
 });
 
 test('site pages: no email address', () => {

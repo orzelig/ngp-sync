@@ -64,33 +64,67 @@ func (a *App) clearSession(w http.ResponseWriter) {
 }
 
 // sessionXID returns the signed-in X id from the session cookie, or "" if it is
-// missing, tampered with, or expired.
+// missing, tampered with, or expired, or if it is not a session of the account
+// that exists now (currentAccount). Every page and POST that reads a session
+// goes through here.
 func (a *App) sessionXID(r *http.Request) string {
+	xid, issuedAt, ok := a.sessionCookieClaims(r)
+	if !ok || !a.currentAccount(xid, issuedAt) {
+		return ""
+	}
+	return xid
+}
+
+// sessionCookieClaims reads the session cookie: the X id and when it was issued
+// (the cookie is set only at login, expiring sessionTTL later, so its issue
+// time is that expiry minus sessionTTL, in whole seconds). ok is false when the
+// cookie is missing, tampered with, or expired. It does not look at the store.
+func (a *App) sessionCookieClaims(r *http.Request) (xid string, issuedAt int64, ok bool) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil {
-		return ""
+		return "", 0, false
 	}
 	dot := strings.IndexByte(c.Value, '.')
 	if dot < 0 {
-		return ""
+		return "", 0, false
 	}
 	msgB, err := base64.RawURLEncoding.DecodeString(c.Value[:dot])
 	if err != nil {
-		return ""
+		return "", 0, false
 	}
 	msg := string(msgB)
 	if !hmac.Equal([]byte(a.sessionSig(msg)), []byte(c.Value[dot+1:])) {
-		return ""
+		return "", 0, false
 	}
 	bar := strings.IndexByte(msg, '|')
 	if bar < 0 {
-		return ""
+		return "", 0, false
 	}
 	exp, err := strconv.ParseInt(msg[bar+1:], 10, 64)
 	if err != nil || time.Now().Unix() > exp {
-		return ""
+		return "", 0, false
 	}
-	return msg[:bar]
+	return msg[:bar], exp - int64(sessionTTL/time.Second), true
+}
+
+// currentAccount reports whether a session or access token for xid, issued at
+// issuedAt (unix seconds), belongs to the account that exists now: xid has a
+// user record, and the credential is no older than that record's CreatedAt,
+// compared in whole seconds. Sessions and access tokens are stateless and
+// outlive a deleted account (ADR 0008); without the CreatedAt check, the
+// person's next X sign-in, which makes a new record, would bring every older
+// cookie and token of theirs back to life.
+func (a *App) currentAccount(xid string, issuedAt int64) bool {
+	u, ok := a.store.GetUser(xid)
+	return ok && issuedAt >= u.CreatedAt.Unix()
+}
+
+// clearStaleSession clears a session cookie that is present but no longer
+// valid, so the browser stops sending it.
+func (a *App) clearStaleSession(w http.ResponseWriter, r *http.Request) {
+	if _, err := r.Cookie(sessionCookieName); err == nil {
+		a.clearSession(w)
+	}
 }
 
 // csrfToken is a stable per-account token tied to the signing secret, embedded
@@ -133,10 +167,12 @@ func urlOrigin(raw string) string {
 
 // postAuth validates session + origin + CSRF for a state-changing POST and
 // returns the signed-in xid. On failure it writes the response and returns
-// ("", false).
+// ("", false). A session of a deleted account, or of an earlier account of the
+// same X id, is no session (sessionXID, ADR 0008): its cookie is cleared.
 func (a *App) postAuth(w http.ResponseWriter, r *http.Request) (string, bool) {
 	xid := a.sessionXID(r)
 	if xid == "" {
+		a.clearStaleSession(w, r)
 		http.Redirect(w, r, "/login", http.StatusFound)
 		return "", false
 	}

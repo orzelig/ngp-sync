@@ -16,6 +16,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"image"
@@ -61,6 +62,8 @@ type App struct {
 	http   *http.Client
 	dynamo *dynamoClient
 
+	syncAdmin *syncAdminClient // go-sync's account-deletion endpoint; nil when not configured (account_delete.go)
+
 	mu        sync.Mutex
 	pending   map[string]pendingAuth // OAuth state → PKCE verifier
 	linkCodes map[string]linkEntry   // one-time device-link codes
@@ -101,6 +104,7 @@ func main() {
 		store:     store,
 		http:      &http.Client{Timeout: 15 * time.Second},
 		dynamo:    newDynamoFromEnv(),
+		syncAdmin: newSyncAdminFromEnv(),
 		pending:   map[string]pendingAuth{},
 		linkCodes: map[string]linkEntry{},
 		linkFails: map[string]failWindow{},
@@ -128,8 +132,9 @@ func main() {
 	mux.HandleFunc("POST /account/revoke", app.handleRevoke)
 	mux.HandleFunc("POST /account/revoke-all", app.handleRevokeAll)
 	mux.HandleFunc("POST /account/logout", app.handleLogout)
-	app.registerPairRoutes(mux)       // add a phone: POST /account/phone, GET /pair, GET /me (pair.go)
-	app.registerDeviceLinkRoutes(mux) // the phone's poll, Confirm and Cancel (devicelink.go)
+	app.registerPairRoutes(mux)          // add a phone: POST /account/phone, GET /pair, GET /me (pair.go)
+	app.registerDeviceLinkRoutes(mux)    // the phone's poll, Confirm and Cancel (devicelink.go)
+	app.registerAccountDeleteRoutes(mux) // Delete my account (account_delete.go, ADR 0008)
 
 	// Anonymous, hardened telemetry sink (see telemetry.go). Currently the
 	// opt-in settings-reset report the NGP browser POSTs. Decoupled from the
@@ -288,6 +293,10 @@ func (a *App) handleDeviceLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	refresh, err := a.store.IssueRefreshToken(entry.XID, in.Device)
+	if errors.Is(err, errAccountGone) { // deleted, or being deleted, since the code was minted
+		jsonError(w, http.StatusUnauthorized, "unknown account")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "storage error")
 		return
@@ -333,8 +342,14 @@ func (a *App) handleVerify(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(claims)
 }
 
+// mintAccessToken mints a sync access token for xid, or errAccountGone when
+// xid has no user record or is being deleted. Its iat is read under the store
+// lock (Store.IssueTime), so it is always before a deletion's wipe began.
 func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
-	now := time.Now()
+	now, ok := a.store.IssueTime(xid)
+	if !ok {
+		return "", errAccountGone
+	}
 	return MintJWT(a.cfg.JWTSecret, Claims{
 		Iss: a.cfg.BaseURL,
 		Sub: "x:" + xid,
@@ -346,6 +361,10 @@ func (a *App) mintAccessToken(xid string, ttl time.Duration) (string, error) {
 
 func (a *App) writeTokenResponseTTL(w http.ResponseWriter, xid, refresh string, ttl time.Duration) {
 	out, err := a.tokenResponse(xid, refresh, ttl)
+	if errors.Is(err, errAccountGone) {
+		jsonError(w, http.StatusUnauthorized, "unknown account")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "token mint failed")
 		return
@@ -533,6 +552,7 @@ type accountView struct {
 func (a *App) handleAccount(w http.ResponseWriter, r *http.Request) {
 	xid := a.sessionXID(r)
 	if xid == "" {
+		a.clearStaleSession(w, r)
 		http.Redirect(w, r, "/login?next=/account", http.StatusFound)
 		return
 	}
@@ -668,6 +688,7 @@ var accountTmpl = template.Must(template.New("account").Parse(`<!doctype html>
   .actions{ display:flex; gap:.6rem; flex-wrap:wrap; margin-top:1.4rem; }
   .btn-danger{ color:#fff; background:var(--danger); border-color:var(--danger); }
   form.inline{ display:inline; margin:0; }
+  a.danger{ color:var(--danger); font-weight:600; font-size:.92rem; }
   footer{ margin-top:2.5rem; font-size:.8rem; color:var(--mut); line-height:1.6; }
   footer a{ color:var(--mut); }
 </style>
@@ -751,6 +772,7 @@ var accountTmpl = template.Must(template.New("account").Parse(`<!doctype html>
       <button type="submit">Log out</button>
     </form>
   </div>
+  <p class="actions"><a class="danger" href="/account/delete">Delete my account</a></p>
 
   <footer>Removing a device stops it from renewing its sync token; it keeps access until its current token next expires (up to its original lifetime). · <a href="https://ngp.one">ngp.one</a></footer>
 </div>

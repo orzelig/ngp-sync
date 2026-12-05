@@ -73,6 +73,30 @@ func TestPostAuthRefusesLookalikeOrigin(t *testing.T) {
 	}
 }
 
+// A valid session cookie for an account with no user record (deleted, ADR
+// 0008) is refused and cleared, and changes nothing.
+func TestPostAuthRefusesSessionWithoutUser(t *testing.T) {
+	e := newTestApp(t)
+	e.app.mu.Lock()
+	e.app.linkCodes = map[string]linkEntry{}
+	e.app.mu.Unlock()
+	if err := e.app.store.DeleteAccount(testXID); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"csrf": {e.app.csrfToken(testXID)}}
+	rec := e.postForm("/account/logout", testBase, form, true)
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/login" {
+		t.Fatalf("%d %q, want 302 to /login", rec.Code, rec.Header().Get("Location"))
+	}
+	cleared := false
+	for _, c := range rec.Result().Cookies() {
+		cleared = cleared || (c.Name == sessionCookieName && c.MaxAge < 0)
+	}
+	if !cleared {
+		t.Error("session cookie not cleared")
+	}
+}
+
 // /login keeps only a safe same-site next path: a browser reads "/\evil.com"
 // as "//evil.com", so it and its kin are dropped (no open redirect).
 func TestLoginNextIsNotAnOpenRedirect(t *testing.T) {
