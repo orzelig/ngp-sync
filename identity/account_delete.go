@@ -7,11 +7,14 @@ package main
 //   2. go-sync wipes the account's synced data, through its admin endpoint
 //      (gosync/0002-ngp-account-delete.patch), and from then on refuses every
 //      access token issued before the wipe;
-//   3. only when go-sync answers 200: the user record and any refresh token are
+//   3. only when go-sync answers 200: the account's vault entry is destroyed,
+//      so its data key is gone (vault.go, ADR 0010);
+//   4. only when that succeeds: the user record and any refresh token are
 //      deleted, and the session cleared.
 //
-// A failed wipe leaves the user record and session, with the devices already
-// signed out, and a retry is safe. Identity never writes the sync table: go-sync
+// A failed wipe leaves the user record, the session and the vault entry, with
+// the devices already signed out, and a retry is safe. So does a failed
+// destroy: the wipe and the destroy both succeed again on the retry. Identity never writes the sync table: go-sync
 // stays its only writer, and identity/dynamo.go stays read-only.
 
 import (
@@ -137,7 +140,16 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. The account record, then the session. A failed save leaves the record
+	// 3. The data key. The destroy needs no master key: an off vault still
+	// edits the file. No entry is success, so a retry after a failed record
+	// save gets past it.
+	if err := a.vaultForDelete().Destroy(syncClientID(xid)); err != nil {
+		log.Printf("account deletion: destroy vault entry: %v", err)
+		http.Error(w, "storage error", http.StatusInternalServerError)
+		return
+	}
+
+	// 4. The account record, then the session. A failed save leaves the record
 	// and the session as they were (Store.DeleteAccount), so the same POST can
 	// be sent again; go-sync answers 200 to a second wipe.
 	if err := a.store.DeleteAccount(xid); err != nil {
@@ -150,6 +162,15 @@ func (a *App) handleAccountDelete(w http.ResponseWriter, r *http.Request) {
 	a.clearSession(w)
 	log.Printf("account deleted")
 	http.Redirect(w, r, "/account/deleted", http.StatusSeeOther)
+}
+
+// vaultForDelete is the vault, or, where none was opened (tests that build an
+// App by hand), an off vault on the file beside the store's.
+func (a *App) vaultForDelete() *Vault {
+	if a.vault != nil {
+		return a.vault
+	}
+	return offVault(vaultPathFor(a.store.path))
 }
 
 // handleAccountDeleted reads no session and names no one.

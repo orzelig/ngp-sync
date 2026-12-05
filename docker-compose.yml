@@ -88,6 +88,13 @@ services:
       # Delete my account calls go-sync's admin endpoint (ADR 0008).
       - SYNC_ADMIN_URL=http://gosync:8296
       - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
+      # The key vault (vault.go, ADR 0010, docs/runbooks/key-vault.md): its
+      # master key is identity's only and is named on no other service. The
+      # vault's routes listen on :8302 on the compose network only: never
+      # publish 8302 and never proxy it.
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?set VAULT_MASTER_KEY in .env (1:<openssl rand -hex 32>, see docs/runbooks/key-vault.md)}
+      - VAULT_MASTER_KEY_OLD=${VAULT_MASTER_KEY_OLD:-}   # only while rotating
+      - VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?set VAULT_INTERNAL_SECRET in .env (openssl rand -hex 32, unlike every other secret)}
       # Read-only access to the sync DB so the account page can show item counts
       # (dynamodb-local runs -sharedDb; these creds only namespace, not gate).
       - AWS_ENDPOINT=http://dynamo:8000

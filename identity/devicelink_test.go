@@ -445,3 +445,70 @@ func TestSameNameDevicesByID(t *testing.T) {
 		t.Error("a name removed a device")
 	}
 }
+
+// The dev claim (ADR 0010): every access token identity mints names its
+// device, the hash of the device's refresh token, on each of the four paths.
+func TestAccessTokensCarryDev(t *testing.T) {
+	e := newTestApp(t)
+	e.mux.HandleFunc("POST /dev/seed", e.app.handleDevSeed)
+	devOf := func(name string, out map[string]any) {
+		t.Helper()
+		refresh, _ := out["refresh_token"].(string)
+		access, _ := out["access_token"].(string)
+		c, err := VerifyJWT(e.app.cfg.JWTSecret, access)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if refresh == "" || c.Dev != hashToken(refresh) {
+			t.Errorf("%s: dev %q, want the hash of the refresh token", name, c.Dev)
+		}
+	}
+
+	// A browser code at /device/link.
+	rec := e.postJSON("/device/link", map[string]string{"code": e.app.mintLinkCode(testXID), "device": "browser"})
+	if rec.Code != 200 {
+		t.Fatalf("/device/link: %d %s", rec.Code, rec.Body)
+	}
+	browser := decodeBody(t, rec)
+	devOf("/device/link", browser)
+
+	// /token, with the browser's refresh token.
+	rec = e.postJSON("/token", map[string]string{"refresh_token": browser["refresh_token"].(string)})
+	if rec.Code != 200 {
+		t.Fatalf("/token: %d %s", rec.Code, rec.Body)
+	}
+	renewed := decodeBody(t, rec)
+	renewed["refresh_token"] = browser["refresh_token"]
+	devOf("/token", renewed)
+
+	// The phone's confirmed poll.
+	devOf("the confirmed poll", e.link(e.mintedCode()))
+
+	// /dev/seed.
+	rec = e.postJSON("/dev/seed", map[string]string{"x_id": "seeded"})
+	if rec.Code != 200 {
+		t.Fatalf("/dev/seed: %d %s", rec.Code, rec.Body)
+	}
+	devOf("/dev/seed", decodeBody(t, rec))
+
+	// Identity cannot mint a token without a device.
+	if tok, err := e.app.mintAccessToken(testXID, "", time.Hour); err == nil || tok != "" {
+		t.Errorf("minted with no dev: %q %v", tok, err)
+	}
+
+	// A token from before dev still passes /verify and /me.
+	old, err := MintJWT(e.app.cfg.JWTSecret, Claims{Iss: testBase, Sub: "x:" + testXID, Aud: jwtAudience,
+		Iat: time.Now().Unix(), Exp: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/verify", "/me"} {
+		if rec := e.getBearer(p, old); rec.Code != 200 {
+			t.Errorf("%s with a token without dev: %d %s", p, rec.Code, rec.Body)
+		}
+	}
+	want := `"dev":"` + hashToken(browser["refresh_token"].(string)) + `"`
+	if rec := e.getBearer("/verify", browser["access_token"].(string)); !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("/verify does not echo dev: %s", rec.Body)
+	}
+}
