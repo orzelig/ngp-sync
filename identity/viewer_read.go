@@ -576,8 +576,10 @@ func newHistoryDeletes() *historyDeletes {
 // add takes one directive, as Chromium's DeleteDirectiveHandler checks it: a
 // global-ID directive needs a global_id and both ends
 // (delete_directive_handler.cc:243-247), a time range needs start < end
-// (:320-323), and a URL directive needs its end time (:368).
-func (d *historyDeletes) add(dd deleteDirective) {
+// (:320-323), and a URL directive needs its end time (:368). It reports what
+// it kept, for the view's budget: 0 when it accepted nothing, so a directive
+// Chromium ignores costs nothing and is dropped at once.
+func (d *historyDeletes) add(dd deleteDirective) (kept int) {
 	if len(dd.GlobalIDs) > 0 && dd.GIDHasRange {
 		g := &gidDelete{start: dd.GIDStart, end: dd.GIDEnd, urls: map[[32]byte]bool{}}
 		d.gids = append(d.gids, g)
@@ -586,15 +588,19 @@ func (d *historyDeletes) add(dd deleteDirective) {
 				d.byID[id] = append(l, g)
 			}
 		}
+		kept += viewEntryCost + viewDirectiveIDCost*len(dd.GlobalIDs)
 	}
 	if dd.HasRange && dd.RangeStart < dd.RangeEnd {
 		d.ranges = append(d.ranges, [2]int64{dd.RangeStart, dd.RangeEnd})
+		kept += viewEntryCost
 	}
 	if dd.HasURL && dd.URL != "" && dd.URLHasEnd {
 		if cur, ok := d.urls[dd.URL]; !ok || dd.URLEnd > cur {
 			d.urls[dd.URL] = dd.URLEnd
 		}
+		kept += viewEntryCost + 2*len(dd.URL)
 	}
+	return kept
 }
 
 // visit is ExpireHistoryForTimes' first pass for one history row: a row whose
@@ -664,12 +670,12 @@ func (r *syncReader) readDeletes(ctx context.Context, op rowOpener, budget *view
 			}
 			return nil
 		}
-		// A directive is kept whole, never cut: what it costs is charged
-		// first, and past the budget the page is the 503 page.
-		if err := budget.take(viewEntryCost + viewDirectiveIDCost*len(dd.GlobalIDs) + 2*len(dd.URL)); err != nil {
-			return err
+		// A directive is kept whole, never cut. Only what add accepted is
+		// charged: one Chromium ignores costs nothing. Past the budget the
+		// page is the 503 page, so memory stays within the budget plus one row.
+		if kept := d.add(dd); kept > 0 {
+			return budget.take(kept)
 		}
-		d.add(dd)
 		return nil
 	})
 	if err != nil {

@@ -857,6 +857,57 @@ func TestReadHistoryDeleteDirectivesUncut(t *testing.T) {
 	}
 }
 
+// R: a directive Chromium ignores is not charged to the view's budget, so it
+// cannot turn the history page into the 503 page; a valid one of the same
+// size still does.
+func TestReadHistoryIgnoredDirectivesCostNothing(t *testing.T) {
+	at := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	const budget = 1 << 20
+	n := budget/viewDirectiveIDCost + 1
+	ids := make([]byte, 0, 9*n)
+	for i := range n {
+		ids = binary.AppendUvarint(ids, uint64(i+1))
+	}
+	longURL := "https://big.example/" + strings.Repeat("a", budget)
+	// A global-ID directive without its range, and a URL directive without
+	// an end time: Chromium ignores both (delete_directive_handler.cc:243-247
+	// and :368).
+	gidNoRange := pbMsg(150251, pbMsg(1, pbBytes(1, ids)))
+	urlNoEnd := pbMsg(150251, pbMsg(3, pbStr(1, longURL)))
+	seed := func() (*dynStandIn, *syncReader) {
+		s, r := readerFor(t)
+		r.budget = budget
+		s.put(readerCID, "h0", 963985, 10, historySpec(at.UnixMicro(), "Visit 0", "https://v0.example/"), nil)
+		return s, r
+	}
+	read := func(r *syncReader) (kindPage, error) {
+		return r.readKind(context.Background(), kindHistory, rowOpener{clientID: readerCID}, nil, 1, time.Now())
+	}
+
+	s, r := seed()
+	s.put(readerCID, "d0", 150251, 100, gidNoRange, nil)
+	s.put(readerCID, "d1", 150251, 101, urlNoEnd, nil)
+	p, err := read(r)
+	if err != nil {
+		t.Fatalf("ignored directives: %v", err)
+	}
+	if got := texts(p); len(got) != 1 || p.Hidden != 0 {
+		t.Fatalf("ignored directives hid or counted: %q hidden %d", got, p.Hidden)
+	}
+
+	// The same payloads, valid: each alone is over the budget.
+	for name, spec := range map[string][]byte{
+		"global id": pbMsg(150251, pbMsg(1, pbBytes(1, ids), pbVar(2, 0), pbVar(3, uint64(at.UnixMicro())))),
+		"url":       urlDirective(longURL, at),
+	} {
+		s, r := seed()
+		s.put(readerCID, "d", 150251, 100, spec, nil)
+		if _, err := read(r); !errors.Is(err, errViewBudget) {
+			t.Fatalf("valid %s directive over the budget: %v", name, err)
+		}
+	}
+}
+
 // R: what the viewer cannot hide (ADR 0013, "What the history page cannot
 // hide"). Each device processes its stored directives at every start and
 // then deletes them; the deletion commit carries only the type's empty field
