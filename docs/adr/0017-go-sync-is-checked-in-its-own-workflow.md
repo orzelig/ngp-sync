@@ -44,6 +44,11 @@ starts reads them.
   workflow uses no repository secret, runs on `pull_request` (never
   `pull_request_target`), has `contents: read` only, and pins its one action
   by commit SHA.
+- The test profile's DynamoDB (`gosync-test-dynamo`) runs on disk inside its
+  container (`-sharedDb -dbPath /tmp`, no volume), as upstream go-sync's CI
+  and production's dynamo do, not `-inMemory`: go-sync's tests expect each
+  commit to get its own millisecond, and in memory a CI runner is fast enough
+  for two to share one and come back out of order.
 - The workflow runs on pull requests and pushes to `main` that touch
   `gosync/**`, `docker-compose.yml` or the workflow file, and on
   `workflow_dispatch`. Because it filters by path, its checks are additional,
