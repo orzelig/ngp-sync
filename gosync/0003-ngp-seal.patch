@@ -1,0 +1,4327 @@
+diff --git a/auth/ngp_seal.go b/auth/ngp_seal.go
+new file mode 100644
+index 0000000..1f8e303
+--- /dev/null
++++ b/auth/ngp_seal.go
+@@ -0,0 +1,27 @@
++package auth
++
++// ngp-sync: the sync data lock (gosync/0003-ngp-seal.patch, ADR 0010).
++
++import (
++	"net/http"
++	"strings"
++)
++
++// BearerJWT returns the request's bearer token and whether it is an NGP token:
++// JWT auth is on (SYNC_JWT_SECRET set) and the token is JWT-shaped. Auth has
++// already verified it by the time NGPVault asks. A Brave-style token, or any
++// token with JWT auth off, is not an NGP token.
++func BearerJWT(r *http.Request) (string, bool) {
++	if JWTSecret() == nil {
++		return "", false
++	}
++	h := r.Header.Get("Authorization")
++	if !strings.HasPrefix(h, bearerPrefix) {
++		return "", false
++	}
++	tkn := strings.TrimPrefix(h, bearerPrefix)
++	if !looksLikeJWT(tkn) {
++		return "", false
++	}
++	return tkn, true
++}
+diff --git a/command/command.go b/command/command.go
+index be405e4..eb4461c 100644
+--- a/command/command.go
++++ b/command/command.go
+@@ -766,7 +766,7 @@ func HandleClientToServerMessage(
+ 		commitRsp := &sync_pb.CommitResponse{}
+ 		pbRsp.Commit = commitRsp
+ 		var err error
+-		pbRsp.ErrorCode, err = handleCommitRequest(context.TODO(), cache, pb.Commit, commitRsp, db, clientID)
++		pbRsp.ErrorCode, err = handleCommitRequest(context.WithoutCancel(ctx), cache, pb.Commit, commitRsp, db, clientID)
+ 		return applyHandlerError(pbRsp, err, "error handling Commit request")
+ 	case sync_pb.ClientToServerMessage_CLEAR_SERVER_DATA:
+ 		csdRsp := &sync_pb.ClearServerDataResponse{}
+diff --git a/controller/controller.go b/controller/controller.go
+index 3421c44..2019676 100644
+--- a/controller/controller.go
++++ b/controller/controller.go
+@@ -29,6 +29,7 @@ func SyncRouter(cache *cache.Cache, datastore datastore.Datastore) chi.Router {
+ 	r.Use(syncMiddleware.Auth)
+ 	r.Use(syncMiddleware.DeletedAccount) // ngp-sync: refuse tokens of a deleted account
+ 	r.Use(syncMiddleware.DisabledChain)
++	datastore = ngpSeal(r, datastore) // ngp-sync: seal writes, open reads (0003)
+ 	r.Method("POST", "/command/", middleware.InstrumentHandler("Command", Command(cache, datastore)))
+ 	return r
+ }
+diff --git a/controller/ngp_seal.go b/controller/ngp_seal.go
+new file mode 100644
+index 0000000..10dce81
+--- /dev/null
++++ b/controller/ngp_seal.go
+@@ -0,0 +1,25 @@
++package controller
++
++// ngp-sync: the sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012).
++
++import (
++	"github.com/go-chi/chi/v5"
++
++	"github.com/brave/go-sync/datastore"
++	syncMiddleware "github.com/brave/go-sync/middleware"
++	"github.com/brave/go-sync/ngpseal"
++)
++
++// ngpSeal installs NGPVault on r and returns db wrapped so that it seals
++// writes and opens reads. It is called inside SyncRouter, so the server and
++// every test that builds SyncRouter go through it. With no Sealer installed
++// it panics, unless NGP_SEAL=off: then only the guard and the wrapper's read
++// check run.
++func ngpSeal(r chi.Router, db datastore.Datastore) datastore.Datastore {
++	s := ngpseal.Current()
++	if s == nil && !ngpseal.OffFromEnv() {
++		panic("ngp seal: SyncRouter built with no Sealer installed and NGP_SEAL is not off")
++	}
++	r.Use(syncMiddleware.NGPVault(s))
++	return ngpseal.Wrap(db, s.Off())
++}
+diff --git a/controller/ngp_seal_test.go b/controller/ngp_seal_test.go
+new file mode 100644
+index 0000000..bd67160
+--- /dev/null
++++ b/controller/ngp_seal_test.go
+@@ -0,0 +1,33 @@
++package controller
++
++import (
++	"testing"
++
++	"github.com/brave/go-sync/cache"
++	"github.com/brave/go-sync/datastore/datastoretest"
++	"github.com/brave/go-sync/ngpseal"
++)
++
++// SyncRouter with no Sealer installed panics unless NGP_SEAL=off: nothing can
++// build a sync router that writes unsealed rows by forgetting to install one.
++func TestNGPUnitSyncRouterNeedsASealer(t *testing.T) {
++	old := ngpseal.Use(nil)
++	defer ngpseal.Use(old)
++	c := cache.NewCache(nil)
++	for _, v := range []string{"", "on", "OFF", "0"} {
++		t.Setenv("NGP_SEAL", v)
++		func() {
++			defer func() {
++				if recover() == nil {
++					t.Errorf("NGP_SEAL=%q: SyncRouter built with no Sealer", v)
++				}
++			}()
++			SyncRouter(c, &datastoretest.MockDatastore{})
++		}()
++	}
++	t.Setenv("NGP_SEAL", "off")
++	SyncRouter(c, &datastoretest.MockDatastore{})
++	ngpseal.Use(ngpseal.New(ngpseal.Config{VaultURL: "http://identity:8302", InternalSecret: "x"}, ngpseal.Options{}))
++	t.Setenv("NGP_SEAL", "")
++	SyncRouter(c, &datastoretest.MockDatastore{})
++}
+diff --git a/datastore/ngp_seal.go b/datastore/ngp_seal.go
+new file mode 100644
+index 0000000..2e3536f
+--- /dev/null
++++ b/datastore/ngp_seal.go
+@@ -0,0 +1,227 @@
++package datastore
++
++// ngp-sync: the sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012).
++//
++// The reads and the one write the seal needs that the Datastore interface does
++// not have. These are methods on *Dynamo only; the interface is not extended.
++// None of them reads or writes a key: they move sealed bytes the caller made.
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sort"
++
++	"github.com/aws/aws-sdk-go-v2/aws"
++	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
++)
++
++// NGPSealMagic starts every sealed Specifics: 0x00 'N' 'G' 'S' 0x01. A
++// marshalled protobuf never starts with 0x00.
++var NGPSealMagic = []byte{0x00, 'N', 'G', 'S', 0x01}
++
++// NGPSealPageSize is how many rows one page of a walk reads.
++const NGPSealPageSize = 200
++
++// NGPPageKey is where the next page of a walk starts; nil is the start of the
++// partition, and a page that returns nil was the last one.
++type NGPPageKey = map[string]types.AttributeValue
++
++const (
++	ngpUnsealedFilter = "attribute_exists(#dt) AND NOT begins_with(#sp, :magic)"
++	ngpSealedFilter   = "begins_with(#sp, :magic)"
++)
++
++func ngpPartitionQuery(clientID, filter string) *dynamodb.QueryInput {
++	return &dynamodb.QueryInput{
++		TableName:              aws.String(Table),
++		KeyConditionExpression: aws.String("#cid = :cid"),
++		FilterExpression:       aws.String(filter),
++		ExpressionAttributeNames: map[string]string{
++			"#cid": pk, "#sp": "Specifics", "#dt": dataTypeAttrName,
++		},
++		ExpressionAttributeValues: map[string]types.AttributeValue{
++			":cid":   &types.AttributeValueMemberS{Value: clientID},
++			":magic": &types.AttributeValueMemberB{Value: NGPSealMagic},
++		},
++		ConsistentRead: aws.Bool(true),
++	}
++}
++
++// NGPGetRow reads one row with a consistent read.
++func (dynamo *Dynamo) NGPGetRow(ctx context.Context, clientID, id string) (*SyncEntity, bool, error) {
++	key, err := attributevalue.MarshalMap(PrimaryKey{ClientID: clientID, ID: id})
++	if err != nil {
++		return nil, false, fmt.Errorf("error marshalling key to read a row: %w", err)
++	}
++	out, err := dynamo.GetItem(ctx, &dynamodb.GetItemInput{
++		Key:            key,
++		TableName:      aws.String(Table),
++		ConsistentRead: aws.Bool(true),
++	})
++	if err != nil {
++		return nil, false, fmt.Errorf("error reading a row: %w", err)
++	}
++	if len(out.Item) == 0 {
++		return nil, false, nil
++	}
++	var e SyncEntity
++	if err := attributevalue.UnmarshalMap(out.Item, &e); err != nil {
++		return nil, false, fmt.Errorf("error unmarshalling a row: %w", err)
++	}
++	return &e, true, nil
++}
++
++// NGPUnsealedPage reads one page of a walk: up to NGPSealPageSize rows of the
++// partition from start, consistently, and returns those among them that have a
++// DataType and whose Specifics does not begin with the magic, with the key the
++// next page starts at. An empty page with a next key is normal: the rows it
++// read were all sealed, or were not sync entities.
++func (dynamo *Dynamo) NGPUnsealedPage(ctx context.Context, clientID string, start NGPPageKey) ([]SyncEntity, NGPPageKey, error) {
++	in := ngpPartitionQuery(clientID, ngpUnsealedFilter)
++	in.Limit = aws.Int32(NGPSealPageSize)
++	in.ExclusiveStartKey = start
++	out, err := dynamo.Query(ctx, in)
++	if err != nil {
++		return nil, nil, fmt.Errorf("error querying unsealed rows: %w", err)
++	}
++	var rows []SyncEntity
++	if err := attributevalue.UnmarshalListOfMaps(out.Items, &rows); err != nil {
++		return nil, nil, fmt.Errorf("error unmarshalling unsealed rows: %w", err)
++	}
++	return rows, out.LastEvaluatedKey, nil
++}
++
++// NGPCountUnsealed is a complete walk that counts the partition's unsealed
++// rows and reads none of them: a Select COUNT with the same filter, followed
++// to the partition's end.
++func (dynamo *Dynamo) NGPCountUnsealed(ctx context.Context, clientID string) (int, error) {
++	in := ngpPartitionQuery(clientID, ngpUnsealedFilter)
++	in.Select = types.SelectCount
++	in.Limit = aws.Int32(NGPSealPageSize)
++	n := 0
++	for {
++		out, err := dynamo.Query(ctx, in)
++		if err != nil {
++			return n, fmt.Errorf("error counting unsealed rows: %w", err)
++		}
++		n += int(out.Count)
++		if len(out.LastEvaluatedKey) == 0 {
++			return n, nil
++		}
++		in.ExclusiveStartKey = out.LastEvaluatedKey
++	}
++}
++
++// NGPHasSealedRow reports whether the partition holds a row whose Specifics
++// begins with the magic. It reads only IDs, and stops at the first.
++func (dynamo *Dynamo) NGPHasSealedRow(ctx context.Context, clientID string) (bool, error) {
++	in := ngpPartitionQuery(clientID, ngpSealedFilter)
++	delete(in.ExpressionAttributeNames, "#dt")
++	in.ExpressionAttributeNames["#id"] = sk
++	in.ProjectionExpression = aws.String("#id")
++	for {
++		out, err := dynamo.Query(ctx, in)
++		if err != nil {
++			return false, fmt.Errorf("error querying sealed rows: %w", err)
++		}
++		if len(out.Items) > 0 {
++			return true, nil
++		}
++		if len(out.LastEvaluatedKey) == 0 {
++			return false, nil
++		}
++		in.ExclusiveStartKey = out.LastEvaluatedKey
++	}
++}
++
++// NGPSealInPlace replaces row's Specifics with sealed and removes its Name and
++// NonUniqueName, on condition that Version, Mtime and Specifics are still what
++// row holds. Version, Mtime and DataTypeMtime are not touched, so no device
++// downloads the row again. A missing row fails the condition and is never
++// written back. It answers false, with no error, when the condition failed:
++// the row changed, and whatever changed it sealed it.
++func (dynamo *Dynamo) NGPSealInPlace(ctx context.Context, row *SyncEntity, sealed []byte) (bool, error) {
++	if row == nil || len(sealed) == 0 {
++		return false, errors.New("nothing to seal")
++	}
++	key, err := attributevalue.MarshalMap(PrimaryKey{ClientID: row.ClientID, ID: row.ID})
++	if err != nil {
++		return false, fmt.Errorf("error marshalling key to seal a row: %w", err)
++	}
++	names := map[string]string{
++		"#cid": pk, "#sp": "Specifics", "#n": "Name", "#nun": "NonUniqueName",
++		"#v": "Version", "#mt": "Mtime",
++	}
++	values := map[string]types.AttributeValue{":new": &types.AttributeValueMemberB{Value: sealed}}
++	cond := "attribute_exists(#cid)"
++	if row.Version != nil {
++		values[":v"] = &types.AttributeValueMemberN{Value: fmt.Sprint(*row.Version)}
++		cond += " AND #v = :v"
++	} else {
++		cond += " AND attribute_not_exists(#v)"
++	}
++	if row.Mtime != nil {
++		values[":mt"] = &types.AttributeValueMemberN{Value: fmt.Sprint(*row.Mtime)}
++		cond += " AND #mt = :mt"
++	} else {
++		cond += " AND attribute_not_exists(#mt)"
++	}
++	if row.Specifics != nil {
++		values[":old"] = &types.AttributeValueMemberB{Value: row.Specifics}
++		cond += " AND #sp = :old"
++	} else {
++		cond += " AND attribute_not_exists(#sp)"
++	}
++	_, err = dynamo.UpdateItem(ctx, &dynamodb.UpdateItemInput{
++		TableName:                 aws.String(Table),
++		Key:                       key,
++		UpdateExpression:          aws.String("SET #sp = :new REMOVE #n, #nun"),
++		ConditionExpression:       aws.String(cond),
++		ExpressionAttributeNames:  names,
++		ExpressionAttributeValues: values,
++	})
++	var ccf *types.ConditionalCheckFailedException
++	if errors.As(err, &ccf) {
++		return false, nil
++	}
++	if err != nil {
++		return false, fmt.Errorf("error sealing a row in place: %w", err)
++	}
++	return true, nil
++}
++
++// NGPEntityClientIDs scans the table to its end for items with a DataType and
++// returns their distinct ClientIDs, sorted. It reads only ClientIDs.
++func (dynamo *Dynamo) NGPEntityClientIDs(ctx context.Context) ([]string, error) {
++	in := &dynamodb.ScanInput{
++		TableName:                aws.String(Table),
++		FilterExpression:         aws.String("attribute_exists(#dt)"),
++		ProjectionExpression:     aws.String("#cid"),
++		ExpressionAttributeNames: map[string]string{"#dt": dataTypeAttrName, "#cid": pk},
++		ConsistentRead:           aws.Bool(true),
++	}
++	seen := map[string]bool{}
++	var ids []string
++	for {
++		out, err := dynamo.Scan(ctx, in)
++		if err != nil {
++			return nil, fmt.Errorf("error scanning for accounts: %w", err)
++		}
++		for _, item := range out.Items {
++			v, ok := item[pk].(*types.AttributeValueMemberS)
++			if ok && !seen[v.Value] {
++				seen[v.Value] = true
++				ids = append(ids, v.Value)
++			}
++		}
++		if len(out.LastEvaluatedKey) == 0 {
++			break
++		}
++		in.ExclusiveStartKey = out.LastEvaluatedKey
++	}
++	sort.Strings(ids)
++	return ids, nil
++}
+diff --git a/middleware/ngp_vault.go b/middleware/ngp_vault.go
+new file mode 100644
+index 0000000..0fed1fa
+--- /dev/null
++++ b/middleware/ngp_vault.go
+@@ -0,0 +1,112 @@
++package middleware
++
++// ngp-sync: the sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012).
++
++import (
++	"net/http"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/ngpseal"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++// NGPVault gets the request's data key and puts the request's sealing record
++// in its context, behind a response guard. It runs after Auth, DeletedAccount
++// and DisabledChain.
++//
++//   - Not an NGP token (a Brave-style token, or SYNC_JWT_SECRET unset): 401.
++//     Nothing is read or written.
++//   - Identity refuses the token or the device: 401. Identity unavailable, or
++//     its answer does not check out: 503. Nothing is read or written.
++//   - After the handler, the account's sync pass starts if one is due.
++//
++// With s off (NGP_SEAL=off, tests only) only the guard is installed: no vault
++// call, no key, and Brave-style tokens pass.
++func NGPVault(s *ngpseal.Sealer) func(http.Handler) http.Handler {
++	return func(next http.Handler) http.Handler {
++		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if s.Off() {
++				req := ngpseal.NewRequest(nil, "", "", 0, nil, nil)
++				next.ServeHTTP(NGPGuard(w, req), r.WithContext(ngpseal.WithRequest(r.Context(), req)))
++				return
++			}
++			ctx := r.Context()
++			token, isNGP := auth.BearerJWT(r)
++			if !isNGP {
++				http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++				return
++			}
++			clientID, ok := ctx.Value(syncContext.ContextKeyClientID).(string)
++			if !ok {
++				http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++				return
++			}
++			db, ok := ctx.Value(syncContext.ContextKeyDatastore).(ngpseal.Store)
++			if !ok {
++				log.Error().Msg("ngp seal: no datastore in the request context")
++				http.Error(w, "unable to complete request", http.StatusInternalServerError)
++				return
++			}
++			key, gen, outcome := s.KeyFor(ctx, token, clientID)
++			switch outcome {
++			case ngpseal.KeyRefused:
++				http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
++				return
++			case ngpseal.KeyUnavailable:
++				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
++				return
++			}
++			req := ngpseal.NewRequest(s, clientID, token, gen, key, db)
++			next.ServeHTTP(NGPGuard(w, req), r.WithContext(ngpseal.WithRequest(ctx, req)))
++			s.MaybeStartPass(req)
++			req.Done()
++		})
++	}
++}
++
++// NGPGuard wraps w so that a request the seal wrapper flagged is answered 500
++// with no body, whatever the handler writes. Upstream turns a datastore error
++// in GetUpdates into a 200 with a sync error code; a row that cannot be
++// trusted must not be answered that way.
++func NGPGuard(w http.ResponseWriter, req *ngpseal.Request) http.ResponseWriter {
++	return &ngpGuard{ResponseWriter: w, req: req}
++}
++
++type ngpGuard struct {
++	http.ResponseWriter
++	req         *ngpseal.Request
++	wroteHeader bool
++	refused     bool
++}
++
++func (g *ngpGuard) WriteHeader(code int) {
++	if g.wroteHeader {
++		return
++	}
++	g.wroteHeader = true
++	if g.req.Flagged() {
++		g.refused = true
++		h := g.Header()
++		for k := range h {
++			delete(h, k)
++		}
++		g.ResponseWriter.WriteHeader(http.StatusInternalServerError)
++		return
++	}
++	g.ResponseWriter.WriteHeader(code)
++}
++
++func (g *ngpGuard) Write(b []byte) (int, error) {
++	if !g.wroteHeader {
++		g.WriteHeader(http.StatusOK)
++	}
++	if g.refused {
++		return len(b), nil
++	}
++	return g.ResponseWriter.Write(b)
++}
++
++// Unwrap lets http.ResponseController reach the writer underneath.
++func (g *ngpGuard) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+diff --git a/middleware/ngp_vault_test.go b/middleware/ngp_vault_test.go
+new file mode 100644
+index 0000000..270ac81
+--- /dev/null
++++ b/middleware/ngp_vault_test.go
+@@ -0,0 +1,53 @@
++package middleware
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/brave/go-sync/ngpseal"
++)
++
++// A request the wrapper flagged is answered 500 with no body, whatever the
++// handler writes; an unflagged one is passed through.
++func TestNGPUnitGuard(t *testing.T) {
++	for _, flag := range []bool{false, true} {
++		req := ngpseal.NewRequest(nil, "c", "t", 0, nil, nil)
++		rec := httptest.NewRecorder()
++		g := NGPGuard(rec, req)
++		if flag {
++			req.Flag()
++		}
++		g.Header().Set("Content-Type", "application/octet-stream")
++		g.WriteHeader(http.StatusOK)
++		_, _ = g.Write([]byte("entities"))
++		switch {
++		case flag && (rec.Code != http.StatusInternalServerError || rec.Body.Len() != 0 || rec.Header().Get("Content-Type") != ""):
++			t.Fatalf("flagged: %d %q", rec.Code, rec.Body)
++		case !flag && (rec.Code != http.StatusOK || rec.Body.String() != "entities"):
++			t.Fatalf("unflagged: %d %q", rec.Code, rec.Body)
++		}
++	}
++	// A handler that writes no header first is guarded too.
++	req := ngpseal.NewRequest(nil, "c", "t", 0, nil, nil)
++	req.Flag()
++	rec := httptest.NewRecorder()
++	_, _ = NGPGuard(rec, req).Write([]byte("x"))
++	if rec.Code != http.StatusInternalServerError || rec.Body.Len() != 0 {
++		t.Fatalf("implicit header: %d %q", rec.Code, rec.Body)
++	}
++}
++
++// With sealing off, Brave-style tokens pass and no vault call is made.
++func TestNGPUnitVaultOffPassesThrough(t *testing.T) {
++	called := false
++	h := NGPVault(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called = ngpseal.RequestFrom(r.Context()) != nil
++	}))
++	req := httptest.NewRequest(http.MethodPost, "/command/", nil)
++	req.Header.Set("Authorization", "Bearer brave-style")
++	h.ServeHTTP(httptest.NewRecorder(), req)
++	if !called {
++		t.Fatal("sealing off did not reach the handler with a request record")
++	}
++}
+diff --git a/ngpadmin/ngp_vault_routes.go b/ngpadmin/ngp_vault_routes.go
+new file mode 100644
+index 0000000..250b0f8
+--- /dev/null
++++ b/ngpadmin/ngp_vault_routes.go
+@@ -0,0 +1,99 @@
++package ngpadmin
++
++// ngp-sync: the sync data lock's admin routes (gosync/0003-ngp-seal.patch,
++// ADR 0010, ADR 0012). On the admin listener, with SYNC_ADMIN_SECRET, checked
++// as the delete route is: 405, 401, 400 before anything is read.
++//
++//	POST /admin/vault/forget     {"account_id":"x:<xid>"} → 200 {"forgotten":n}
++//	POST /admin/vault/seal-idle  {} or empty              → the nine counts and done
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"net/http"
++	"time"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/ngpseal"
++)
++
++const (
++	// ForgetPath drops an account's cached data keys.
++	ForgetPath = "/admin/vault/forget"
++	// SealIdlePath seals and marks accounts that have not synced since the lock.
++	SealIdlePath = "/admin/vault/seal-idle"
++)
++
++// registerNGPVaultRoutes adds the two vault routes to the admin mux.
++func registerNGPVaultRoutes(mux *http.ServeMux, h *handler) {
++	mux.HandleFunc(ForgetPath, h.vaultRoute(h.forget))
++	mux.HandleFunc(SealIdlePath, h.vaultRoute(h.sealIdle))
++}
++
++// ngpWiped is the wipe's first step: the account's cached keys are dropped and
++// its ClientID leaves the sealed set, before anything is deleted.
++func ngpWiped(clientID string) { ngpseal.Current().Wiped(clientID) }
++
++// vaultRoute runs the delete route's method and secret checks first.
++func (h *handler) vaultRoute(next http.HandlerFunc) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost {
++			w.Header().Set("Allow", http.MethodPost)
++			writeError(w, http.StatusMethodNotAllowed)
++			return
++		}
++		if !h.authorized(r) {
++			writeError(w, http.StatusUnauthorized)
++			return
++		}
++		next(w, r)
++	}
++}
++
++func (h *handler) forget(w http.ResponseWriter, r *http.Request) {
++	var in struct {
++		AccountID string `json:"account_id"`
++	}
++	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
++	if err := dec.Decode(&in); err != nil || !auth.ValidAccountID(in.AccountID) {
++		writeError(w, http.StatusBadRequest)
++		return
++	}
++	clientID := auth.ClientIDForAccount(in.AccountID)
++	n := ngpseal.Current().Forget(clientID)
++	log.Info().Str("clientID", clientID).Int("forgotten", n).Msg("ngp seal: account's keys forgotten")
++	writeJSON(w, http.StatusOK, map[string]int{"forgotten": n})
++}
++
++func (h *handler) sealIdle(w http.ResponseWriter, r *http.Request) {
++	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
++	if err != nil {
++		writeError(w, http.StatusBadRequest)
++		return
++	}
++	if b := bytes.TrimSpace(body); len(b) > 0 {
++		var in map[string]json.RawMessage
++		if json.Unmarshal(b, &in) != nil || len(in) != 0 {
++			writeError(w, http.StatusBadRequest)
++			return
++		}
++	}
++	s := ngpseal.Current()
++	db, ok := h.store.(ngpseal.Store)
++	if s.Off() || !ok {
++		writeError(w, http.StatusServiceUnavailable)
++		return
++	}
++	// A run can take far longer than the listener's 30-second write deadline;
++	// this route alone lifts it.
++	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
++	counts, status := s.SealIdle(r.Context(), db, r.Header.Get("Authorization"))
++	if status == http.StatusConflict || status == http.StatusServiceUnavailable {
++		writeError(w, status)
++		return
++	}
++	writeJSON(w, status, counts)
++}
+diff --git a/ngpadmin/ngp_vault_routes_unit_test.go b/ngpadmin/ngp_vault_routes_unit_test.go
+new file mode 100644
+index 0000000..d9b945f
+--- /dev/null
++++ b/ngpadmin/ngp_vault_routes_unit_test.go
+@@ -0,0 +1,69 @@
++package ngpadmin
++
++// The vault routes' checks, with no DynamoDB (0003). Sealing itself is tested
++// in ngpseal's suite.
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/brave/go-sync/ngpseal"
++)
++
++func postTo(h http.Handler, path, auth, body string) *httptest.ResponseRecorder {
++	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++	if auth != "" {
++		req.Header.Set("Authorization", auth)
++	}
++	rec := httptest.NewRecorder()
++	h.ServeHTTP(rec, req)
++	return rec
++}
++
++func TestNGPUnitVaultRoutesCheckMethodSecretAndBody(t *testing.T) {
++	h, store, _ := newUnitHandler(t)
++	for _, p := range []string{ForgetPath, SealIdlePath} {
++		req := httptest.NewRequest(http.MethodGet, p, nil)
++		req.Header.Set("Authorization", "Bearer "+unitSecret)
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		if rec.Code != http.StatusMethodNotAllowed {
++			t.Errorf("GET %s: %d, want 405", p, rec.Code)
++		}
++		for _, a := range []string{"", "Bearer jwt-secret", "Bearer " + unitSecret + "x", unitSecret} {
++			if rec := postTo(h, p, a, `{}`); rec.Code != http.StatusUnauthorized {
++				t.Errorf("%s with %q: %d, want 401", p, a, rec.Code)
++			}
++		}
++	}
++	for _, b := range []string{``, `{}`, `{"account_id":"4242"}`, `{"account_id":"x:../a"}`, `nope`} {
++		if rec := postTo(h, ForgetPath, "Bearer "+unitSecret, b); rec.Code != http.StatusBadRequest {
++			t.Errorf("forget %q: %d, want 400", b, rec.Code)
++		}
++	}
++	for _, b := range []string{`{"x":1}`, `[]`, `nope`} {
++		if rec := postTo(h, SealIdlePath, "Bearer "+unitSecret, b); rec.Code != http.StatusBadRequest {
++			t.Errorf("seal-idle %q: %d, want 400", b, rec.Code)
++		}
++	}
++	if len(store.calls) != 0 {
++		t.Fatalf("store touched: %v", store.calls)
++	}
++}
++
++func TestNGPUnitForgetAndSealIdleWithSealingOff(t *testing.T) {
++	old := ngpseal.Use(nil)
++	defer ngpseal.Use(old)
++	h, _, _ := newUnitHandler(t)
++	rec := postTo(h, ForgetPath, "Bearer "+unitSecret, `{"account_id":"x:4242"}`)
++	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"forgotten":0}` {
++		t.Fatalf("forget with sealing off: %d %s", rec.Code, rec.Body)
++	}
++	for _, b := range []string{``, `{}`, " {} \n"} {
++		if rec := postTo(h, SealIdlePath, "Bearer "+unitSecret, b); rec.Code != http.StatusServiceUnavailable {
++			t.Fatalf("seal-idle with sealing off: %d, want 503", rec.Code)
++		}
++	}
++}
+diff --git a/ngpadmin/ngpadmin.go b/ngpadmin/ngpadmin.go
+index 382eec8..6c6bccf 100644
+--- a/ngpadmin/ngpadmin.go
++++ b/ngpadmin/ngpadmin.go
+@@ -81,6 +81,7 @@ func NewHandler(store Store, c *cache.Cache, now func() time.Time) (http.Handler
+ 	h := &handler{secretSum: sha256.Sum256(secret), store: store, cache: c, now: now}
+ 	mux := http.NewServeMux()
+ 	mux.Handle(DeletePath, h)
++	registerNGPVaultRoutes(mux, h) // ngp-sync: forget and seal-idle (0003)
+ 	return mux, ""
+ }
+ 
+@@ -164,6 +165,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ // while the items were being deleted is refused too; then the account's cache
+ // keys. It returns the items deleted and the marker's final DeletedAt.
+ func (h *handler) wipe(ctx context.Context, clientID string) (int, int64, error) {
++	ngpWiped(clientID) // ngp-sync: drop its keys and its sealed mark first (0003)
+ 	if err := h.store.PutDeletionMarker(ctx, clientID, h.now().Unix()); err != nil {
+ 		return 0, 0, err
+ 	}
+diff --git a/ngpadmin/ngpadmin_unit_test.go b/ngpadmin/ngpadmin_unit_test.go
+index 5816f14..73b858f 100644
+--- a/ngpadmin/ngpadmin_unit_test.go
++++ b/ngpadmin/ngpadmin_unit_test.go
+@@ -211,10 +211,21 @@ func TestNGPUnitHandlerNeedsItsOwnSecret(t *testing.T) {
+ 	}
+ }
+ 
+-// Only the one route is served.
+-func TestNGPUnitOnlyTheDeleteRoute(t *testing.T) {
++// Exactly three routes are served (0003 adds the two vault routes); anything
++// else is 404.
++func TestNGPUnitOnlyTheThreeRoutes(t *testing.T) {
+ 	h, store, _ := newUnitHandler(t)
+-	for _, p := range []string{"/", "/admin", "/v2/command/", "/admin/account/delete/x"} {
++	for _, p := range []string{DeletePath, ForgetPath, SealIdlePath} {
++		req := httptest.NewRequest(http.MethodGet, p, nil)
++		req.Header.Set("Authorization", "Bearer "+unitSecret)
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, req)
++		if rec.Code != http.StatusMethodNotAllowed {
++			t.Errorf("GET %s: %d, want 405 (the route exists)", p, rec.Code)
++		}
++	}
++	for _, p := range []string{"/", "/admin", "/v2/command/", "/admin/account/delete/x",
++		"/admin/vault", "/admin/vault/", "/admin/vault/unwrap", "/admin/vault/forget/x", "/vault/create"} {
+ 		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{"account_id":"x:4242"}`))
+ 		req.Header.Set("Authorization", "Bearer "+unitSecret)
+ 		rec := httptest.NewRecorder()
+diff --git a/ngpseal/backfill.go b/ngpseal/backfill.go
+new file mode 100644
+index 0000000..0f567fd
+--- /dev/null
++++ b/ngpseal/backfill.go
+@@ -0,0 +1,365 @@
++package ngpseal
++
++import (
++	"bytes"
++	"context"
++	"encoding/base64"
++	"encoding/json"
++	"net/http"
++	"regexp"
++	"time"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/datastore"
++)
++
++const (
++	// MaxPasses is how many sync passes run at once in the process.
++	MaxPasses = 2
++	// PassRetryAfter is how long after an unmarked pass the next may start.
++	PassRetryAfter = 60 * time.Second
++	// IdleAccountBudget is how long seal-idle holds one account's new key:
++	// the same bound as a cached key.
++	IdleAccountBudget = MaxKeyLife
++	// IdleRunBudget is when seal-idle stops starting new accounts.
++	IdleRunBudget = 10 * time.Minute
++
++	firstBackoff = time.Second
++	maxBackoff   = 30 * time.Second
++)
++
++var clientIDRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
++
++// sealLoop seals clientID's rows without the magic with key until one
++// complete walk finds none ("clean", true), or until the clock reaches until
++// or ctx ends ("not finished", false). A walk follows LastEvaluatedKey to the
++// partition's end; nothing else ends it. A walk that sealed nothing waits
++// before the next: 1 second, doubling to 30, back to 1 once a row is sealed.
++func (s *Sealer) sealLoop(ctx context.Context, db Store, clientID string, key []byte, until time.Time) bool {
++	stopped := func() bool { return ctx.Err() != nil || !s.now().Before(until) }
++	backoff := firstBackoff
++	logged := map[string]bool{}
++	for {
++		if stopped() {
++			return false
++		}
++		found, sealed, complete := s.walk(ctx, db, clientID, key, stopped, logged)
++		if complete && found == 0 {
++			return true
++		}
++		if sealed > 0 {
++			backoff = firstBackoff
++			continue
++		}
++		if stopped() || !s.sleep(ctx, backoff) {
++			return false
++		}
++		backoff = min(backoff*2, maxBackoff)
++	}
++}
++
++// walk is one walk from the start of the partition. It returns the unsealed
++// rows it found, how many of them it sealed, and whether it reached the end.
++// A DynamoDB error cuts it short; the loop then walks again.
++func (s *Sealer) walk(
++	ctx context.Context, db Store, clientID string, key []byte, stopped func() bool, logged map[string]bool,
++) (int, int, bool) {
++	found, sealed := 0, 0
++	var start datastore.NGPPageKey
++	for {
++		if stopped() {
++			return found, sealed, false
++		}
++		rows, next, err := db.NGPUnsealedPage(ctx, clientID, start)
++		if err != nil {
++			log.Error().Err(err).Str("clientID", clientID).Msg("ngp seal: walk cut short")
++			return found, sealed, false
++		}
++		for i := range rows {
++			if stopped() {
++				return found, sealed, false
++			}
++			row := &rows[i]
++			if row.DataType == nil || IsSealed(row.Specifics) {
++				continue // the filter's work, checked again here: never counted as unsealed
++			}
++			found++
++			ok, err := sealRow(ctx, db, key, row)
++			if err != nil {
++				if !logged[row.ID] {
++					logged[row.ID] = true
++					log.Error().Err(err).Str("clientID", clientID).Str("id", row.ID).Msg("ngp seal: a row could not be sealed")
++				}
++				return found, sealed, false
++			}
++			if ok {
++				sealed++
++			}
++		}
++		if len(next) == 0 {
++			return found, sealed, true
++		}
++		start = next
++	}
++}
++
++// sealRow is the in-place step for one row read by a walk.
++func sealRow(ctx context.Context, db Store, key []byte, row *datastore.SyncEntity) (bool, error) {
++	if row.ClientID == "" || IsSealed(row.Specifics) {
++		return false, nil
++	}
++	s, err := Seal(key, row)
++	if err != nil {
++		return false, err
++	}
++	return db.NGPSealInPlace(ctx, row, s.Specifics)
++}
++
++// MaybeStartPass starts the sync pass for r's account when one is due: sealing
++// is on, the account is not in the sealed set, no pass runs for it, fewer than
++// MaxPasses run in the process, its last unmarked pass ended PassRetryAfter
++// ago or more, and its counter is what the request began with. The pass runs
++// with the request's key and token until the key's cache entry lapses.
++func (s *Sealer) MaybeStartPass(r *Request) bool {
++	if s.Off() || r == nil || r.DB == nil || len(r.key) != KeySize {
++		return false
++	}
++	until, ok := s.keyExpiry(r.Token, r.ClientID)
++	if !ok {
++		return false
++	}
++	s.mu.Lock()
++	last, unmarked := s.lastUnmarked[r.ClientID]
++	due := !s.sealed[r.ClientID] && !s.passes[r.ClientID] && s.running < MaxPasses &&
++		(!unmarked || s.now().Sub(last) >= PassRetryAfter) && s.gen[r.ClientID] == r.Gen
++	if !due {
++		s.mu.Unlock()
++		return false
++	}
++	s.passes[r.ClientID] = true
++	s.running++
++	s.wg.Add(1)
++	s.mu.Unlock()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	untrack := s.track(r.ClientID, cancel)
++	key := bytes.Clone(r.key)
++	clientID, token, gen, db := r.ClientID, r.Token, r.Gen, r.DB
++	go func() {
++		marked := false
++		defer func() {
++			clear(key)
++			untrack()
++			cancel()
++			s.mu.Lock()
++			delete(s.passes, clientID)
++			s.running--
++			if marked {
++				delete(s.lastUnmarked, clientID)
++			} else {
++				s.lastUnmarked[clientID] = s.now()
++			}
++			s.mu.Unlock()
++			s.wg.Done()
++		}()
++		if !s.sealLoop(ctx, db, clientID, key, until) {
++			log.Info().Str("clientID", clientID).Msg("ngp seal: pass not finished; the next request starts it again")
++			return
++		}
++		marked = s.markByToken(ctx, clientID, token, gen)
++	}()
++	return true
++}
++
++// markByToken sends /vault/sealed form 1 with the token the pass ran under,
++// and on 204 puts the account in the sealed set, if it was not forgotten
++// meanwhile. Any other answer leaves the set as it was.
++func (s *Sealer) markByToken(ctx context.Context, clientID, token string, gen uint64) bool {
++	status, _, err := s.post(ctx, "/vault/sealed", "Bearer "+s.cfg.InternalSecret,
++		map[string]string{"token": token}, MarkTimeout)
++	if err != nil || status != http.StatusNoContent {
++		log.Error().Str("clientID", clientID).Int("status", status).Msg("ngp seal: the mark was not recorded")
++		return false
++	}
++	if !s.markIfCurrent(clientID, gen) {
++		return false
++	}
++	log.Info().Str("clientID", clientID).Msg("ngp seal: account sealed and marked")
++	return true
++}
++
++// IdleCounts is seal-idle's answer.
++type IdleCounts struct {
++	SealedAndMarked  int  `json:"sealed_and_marked"`
++	MarkedOnly       int  `json:"marked_only"`
++	Skipped          int  `json:"skipped"`
++	PartlySealed     int  `json:"partly_sealed"`
++	Unmarked         int  `json:"unmarked"`
++	Unsealed         int  `json:"unsealed"`
++	SealedWithoutKey int  `json:"sealed_without_key"`
++	Errors           int  `json:"errors"`
++	Orphans          int  `json:"orphans"`
++	Done             bool `json:"done"`
++}
++
++// SealIdle is POST /admin/vault/seal-idle: it seals and marks the accounts
++// that have not synced since the lock, with the operator's own Authorization
++// header on every call to identity. It never calls /vault/unwrap. It answers
++// the counts and the HTTP status: 200; 409 while another run is going; 503
++// with sealing off; 502 when identity gave no answer or refused the header;
++// 500 when the table could not be scanned.
++func (s *Sealer) SealIdle(ctx context.Context, db Store, authorization string) (IdleCounts, int) {
++	var c IdleCounts
++	if s.Off() {
++		return c, http.StatusServiceUnavailable
++	}
++	s.mu.Lock()
++	if s.idleRunning {
++		s.mu.Unlock()
++		return c, http.StatusConflict
++	}
++	s.idleRunning = true
++	s.mu.Unlock()
++	defer func() {
++		s.mu.Lock()
++		s.idleRunning = false
++		s.mu.Unlock()
++	}()
++
++	began := s.now()
++	status := http.StatusOK
++	defer func() {
++		log.Info().Interface("counts", c).Int("status", status).Msg("ngp seal: seal-idle run ended")
++	}()
++	// Work on an account never uses the caller's cancel: a dropped connection
++	// never abandons an account whose key is held.
++	work := context.WithoutCancel(ctx)
++	ids, err := db.NGPEntityClientIDs(work)
++	if err != nil {
++		log.Error().Err(err).Msg("ngp seal: seal-idle could not scan the table")
++		status = http.StatusInternalServerError
++		return c, status
++	}
++	for _, clientID := range ids {
++		if ctx.Err() != nil || s.now().Sub(began) >= IdleRunBudget {
++			return c, status
++		}
++		if s.idleAccount(work, db, authorization, clientID, &c) {
++			status = http.StatusBadGateway
++			return c, status
++		}
++	}
++	c.Done = true
++	return c, status
++}
++
++// idleAccount is seal-idle's work on one partition. It returns true when the
++// run must end.
++func (s *Sealer) idleAccount(ctx context.Context, db Store, authorization, clientID string, c *IdleCounts) bool {
++	if !clientIDRe.MatchString(clientID) {
++		log.Warn().Str("clientID", clientID).Msg("ngp seal: seal-idle orphan partition")
++		c.Orphans++
++		return false
++	}
++	unsealed, err := db.NGPCountUnsealed(ctx, clientID)
++	if err != nil {
++		log.Error().Err(err).Str("clientID", clientID).Msg("ngp seal: seal-idle first walk failed")
++		c.Errors++
++		return false
++	}
++	if unsealed == 0 {
++		// Branch C: no unsealed row. Mark it, with no key.
++		return s.idleMark(ctx, authorization, clientID, c, &c.MarkedOnly)
++	}
++	hasSealed, err := db.NGPHasSealedRow(ctx, clientID)
++	if err != nil {
++		log.Error().Err(err).Str("clientID", clientID).Msg("ngp seal: seal-idle first walk failed")
++		c.Errors++
++		return false
++	}
++	if hasSealed {
++		// Branch B: partly sealed. No call to identity, nothing changed.
++		log.Warn().Str("clientID", clientID).Int("unsealed", unsealed).
++			Msg("ngp seal: seal-idle partly sealed partition; look the ClientID up in vault.json")
++		c.PartlySealed++
++		return false
++	}
++	// Branch A: only rows without the magic. Ask for a key.
++	status, body, err := s.post(ctx, "/vault/create", authorization, map[string]string{"client_id": clientID}, UnwrapTimeout)
++	switch {
++	case err != nil || status == http.StatusUnauthorized:
++		log.Error().Str("clientID", clientID).Int("status", status).
++			Msg("ngp seal: seal-idle: identity gave no answer or refused the admin secret")
++		return true
++	case status == http.StatusConflict:
++		c.Skipped++
++		return false
++	case status == http.StatusNotFound:
++		log.Warn().Str("clientID", clientID).Msg("ngp seal: seal-idle orphan partition")
++		c.Orphans++
++		return false
++	case status != http.StatusCreated:
++		log.Error().Str("clientID", clientID).Int("status", status).Msg("ngp seal: seal-idle create failed")
++		c.Errors++
++		return false
++	}
++	var a struct {
++		Key string `json:"key"`
++	}
++	_ = json.Unmarshal(body, &a)
++	key, err := base64.StdEncoding.DecodeString(a.Key)
++	clear(body)
++	if err != nil || len(key) != KeySize {
++		clear(key)
++		log.Error().Str("clientID", clientID).Msg("ngp seal: seal-idle create answer does not check out")
++		c.Errors++
++		return false
++	}
++	gen := s.Gen(clientID)
++	acctCtx, cancel := context.WithCancel(ctx)
++	untrack := s.track(clientID, cancel)
++	clean := s.sealLoop(acctCtx, db, clientID, key, s.now().Add(IdleAccountBudget))
++	clear(key)
++	untrack()
++	cancel()
++	if !clean {
++		left, _ := db.NGPCountUnsealed(ctx, clientID)
++		log.Error().Str("clientID", clientID).Int("rowsLeft", left).
++			Msg("ngp seal: seal-idle could not finish; only the account's own next sync finishes it")
++		c.Unsealed++
++		return false
++	}
++	if s.Gen(clientID) != gen {
++		c.Unmarked++ // forgotten or wiped meanwhile: no mark
++		return false
++	}
++	return s.idleMark(ctx, authorization, clientID, c, &c.SealedAndMarked)
++}
++
++// idleMark sends /vault/sealed form 2 and counts its answer in ok on 204.
++func (s *Sealer) idleMark(ctx context.Context, authorization, clientID string, c *IdleCounts, ok *int) bool {
++	gen := s.Gen(clientID)
++	status, body, err := s.post(ctx, "/vault/sealed", authorization, map[string]string{"client_id": clientID}, MarkTimeout)
++	switch {
++	case err != nil || status == http.StatusUnauthorized:
++		log.Error().Str("clientID", clientID).Int("status", status).
++			Msg("ngp seal: seal-idle: identity gave no answer or refused the admin secret")
++		c.Unmarked++
++		return true
++	case status == http.StatusNoContent:
++		s.markIfCurrent(clientID, gen)
++		*ok++
++	case status == http.StatusNotFound && errorWord(body) == "entry":
++		log.Error().Str("clientID", clientID).
++			Msg("ngp seal: seal-idle sealed without a key; restore vault.json from its backup, never make a key")
++		c.SealedWithoutKey++
++	case status == http.StatusNotFound:
++		log.Warn().Str("clientID", clientID).Msg("ngp seal: seal-idle orphan partition")
++		c.Orphans++
++	default:
++		log.Error().Str("clientID", clientID).Int("status", status).Msg("ngp seal: seal-idle mark failed")
++		c.Unmarked++
++	}
++	return false
++}
+diff --git a/ngpseal/config.go b/ngpseal/config.go
+new file mode 100644
+index 0000000..9025016
+--- /dev/null
++++ b/ngpseal/config.go
+@@ -0,0 +1,62 @@
++package ngpseal
++
++import (
++	"net/url"
++	"os"
++)
++
++// MinInternalSecretLen is the shortest VAULT_INTERNAL_SECRET go-sync starts
++// with; identity has the same rule.
++const MinInternalSecretLen = 32
++
++// Config is how go-sync seals, read from its environment at start.
++type Config struct {
++	// Off is NGP_SEAL=off: tests only. Rows are written as upstream writes
++	// them, and a sealed row still fails closed.
++	Off bool
++	// VaultURL is identity's vault listener, e.g. http://identity:8302.
++	VaultURL string
++	// InternalSecret is VAULT_INTERNAL_SECRET, which go-sync shows identity on
++	// /vault/unwrap and /vault/sealed (form 1). It is the only secret the
++	// vault client holds.
++	InternalSecret string
++}
++
++// OffFromEnv reports whether NGP_SEAL is exactly "off".
++func OffFromEnv() bool { return os.Getenv("NGP_SEAL") == "off" }
++
++// ConfigFromEnv returns the configuration, or nil and the reason go-sync must
++// not start:
++//
++//   - VAULT_MASTER_KEY or VAULT_MASTER_KEY_OLD is set, whatever NGP_SEAL says;
++//   - NGP_SEAL is not "off", and VAULT_URL is not an http URL with a host,
++//     VAULT_INTERNAL_SECRET is shorter than 32 characters or equals
++//     SYNC_JWT_SECRET or SYNC_ADMIN_SECRET, or SYNC_JWT_SECRET is unset.
++func ConfigFromEnv() (*Config, string) {
++	for _, name := range []string{"VAULT_MASTER_KEY", "VAULT_MASTER_KEY_OLD"} {
++		if _, set := os.LookupEnv(name); set {
++			return nil, name + " is in go-sync's environment; it is identity's only"
++		}
++	}
++	if OffFromEnv() {
++		return &Config{Off: true}, ""
++	}
++	u, err := url.Parse(os.Getenv("VAULT_URL"))
++	if os.Getenv("VAULT_URL") == "" || err != nil || u.Scheme != "http" || u.Host == "" {
++		return nil, "VAULT_URL is not an http URL with a host"
++	}
++	secret := os.Getenv("VAULT_INTERNAL_SECRET")
++	switch {
++	case secret == "":
++		return nil, "VAULT_INTERNAL_SECRET is not set"
++	case len(secret) < MinInternalSecretLen:
++		return nil, "VAULT_INTERNAL_SECRET is shorter than 32 characters"
++	case os.Getenv("SYNC_JWT_SECRET") == "":
++		return nil, "SYNC_JWT_SECRET is not set"
++	case secret == os.Getenv("SYNC_JWT_SECRET"):
++		return nil, "VAULT_INTERNAL_SECRET equals SYNC_JWT_SECRET"
++	case secret == os.Getenv("SYNC_ADMIN_SECRET"):
++		return nil, "VAULT_INTERNAL_SECRET equals SYNC_ADMIN_SECRET"
++	}
++	return &Config{VaultURL: u.String(), InternalSecret: secret}, ""
++}
+diff --git a/ngpseal/config_test.go b/ngpseal/config_test.go
+new file mode 100644
+index 0000000..cb1a981
+--- /dev/null
++++ b/ngpseal/config_test.go
+@@ -0,0 +1,75 @@
++package ngpseal
++
++import (
++	"os"
++	"strings"
++	"testing"
++)
++
++func TestNGPUnitConfigFromEnv(t *testing.T) {
++	good := map[string]string{
++		"VAULT_URL":             "http://identity:8302",
++		"VAULT_INTERNAL_SECRET": strings.Repeat("i", 32),
++		"SYNC_JWT_SECRET":       strings.Repeat("j", 32),
++		"SYNC_ADMIN_SECRET":     strings.Repeat("a", 32),
++	}
++	set := func(t *testing.T, env map[string]string) {
++		for _, k := range []string{"NGP_SEAL", "VAULT_URL", "VAULT_INTERNAL_SECRET", "SYNC_JWT_SECRET",
++			"SYNC_ADMIN_SECRET", "VAULT_MASTER_KEY", "VAULT_MASTER_KEY_OLD"} {
++			t.Setenv(k, "")
++			os.Unsetenv(k)
++		}
++		for k, v := range env {
++			t.Setenv(k, v)
++		}
++	}
++	with := func(k, v string) map[string]string {
++		m := map[string]string{}
++		for a, b := range good {
++			m[a] = b
++		}
++		if v == "<unset>" {
++			delete(m, k)
++		} else {
++			m[k] = v
++		}
++		return m
++	}
++	refused := map[string]map[string]string{
++		"VAULT_URL unset":         with("VAULT_URL", "<unset>"),
++		"VAULT_URL https":         with("VAULT_URL", "https://identity:8302"),
++		"VAULT_URL no host":       with("VAULT_URL", "http://"),
++		"secret unset":            with("VAULT_INTERNAL_SECRET", "<unset>"),
++		"secret 31 characters":    with("VAULT_INTERNAL_SECRET", strings.Repeat("i", 31)),
++		"secret = jwt secret":     with("VAULT_INTERNAL_SECRET", good["SYNC_JWT_SECRET"]),
++		"secret = admin secret":   with("VAULT_INTERNAL_SECRET", good["SYNC_ADMIN_SECRET"]),
++		"SYNC_JWT_SECRET unset":   with("SYNC_JWT_SECRET", "<unset>"),
++		"VAULT_MASTER_KEY set":    with("VAULT_MASTER_KEY", "1:abc"),
++		"VAULT_MASTER_KEY empty":  with("VAULT_MASTER_KEY", ""),
++		"VAULT_MASTER_KEY_OLD":    with("VAULT_MASTER_KEY_OLD", "1:abc"),
++		"off with master key":     {"NGP_SEAL": "off", "VAULT_MASTER_KEY": "1:abc"},
++		"off with old key":        {"NGP_SEAL": "off", "VAULT_MASTER_KEY_OLD": "1:abc"},
++		"NGP_SEAL=OFF is not off": {"NGP_SEAL": "OFF"},
++	}
++	for name, env := range refused {
++		t.Run(name, func(t *testing.T) {
++			set(t, env)
++			if cfg, reason := ConfigFromEnv(); cfg != nil || reason == "" {
++				t.Fatalf("config %+v, reason %q", cfg, reason)
++			}
++		})
++	}
++	t.Run("good", func(t *testing.T) {
++		set(t, good)
++		cfg, reason := ConfigFromEnv()
++		if cfg == nil || cfg.Off || cfg.VaultURL != "http://identity:8302" || cfg.InternalSecret != good["VAULT_INTERNAL_SECRET"] {
++			t.Fatalf("config %+v, reason %q", cfg, reason)
++		}
++	})
++	t.Run("off alone", func(t *testing.T) {
++		set(t, map[string]string{"NGP_SEAL": "off"})
++		if cfg, reason := ConfigFromEnv(); cfg == nil || !cfg.Off {
++			t.Fatalf("config %+v, reason %q", cfg, reason)
++		}
++	})
++}
+diff --git a/ngpseal/keys.go b/ngpseal/keys.go
+new file mode 100644
+index 0000000..d967ced
+--- /dev/null
++++ b/ngpseal/keys.go
+@@ -0,0 +1,411 @@
++package ngpseal
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"io"
++	"net/http"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/rs/zerolog/log"
++)
++
++const (
++	// MaxKeyLife is the longest go-sync keeps a data key: 15 minutes, whatever
++	// identity's expires_in says.
++	MaxKeyLife = 15 * time.Minute
++	// UnwrapTimeout covers identity's search for sealed rows before it makes a
++	// key, which can take 20 seconds (vaultProbeTimeout in identity).
++	UnwrapTimeout = 25 * time.Second
++	// MarkTimeout is how long a /vault/sealed call may take.
++	MarkTimeout = 10 * time.Second
++	// SweepEvery is how often expired keys are zeroed and dropped.
++	SweepEvery = time.Minute
++
++	maxAnswerBytes = 4096
++)
++
++// Outcome is what asking identity for a request's key came to.
++type Outcome int
++
++const (
++	// KeyOK: the request goes on with the key.
++	KeyOK Outcome = iota
++	// KeyRefused: identity refused the token or the device; the device gets 401.
++	KeyRefused
++	// KeyUnavailable: identity is down, the vault is off, the two containers
++	// disagree on VAULT_INTERNAL_SECRET, or the answer did not check out; the
++	// device gets 503.
++	KeyUnavailable
++)
++
++type entry struct {
++	clientID string
++	key      []byte
++	expires  time.Time
++}
++
++// Sealer is go-sync's one sealing state: the configuration, the key cache, the
++// sealed set, the per-account counters, the running passes, the clock and the
++// HTTP client. All of it is memory only: never Redis, DynamoDB, a file or a log.
++type Sealer struct {
++	cfg    Config
++	now    func() time.Time
++	sleep  func(ctx context.Context, d time.Duration) bool
++	client *http.Client
++
++	mu           sync.Mutex
++	keys         map[[sha256.Size]byte]*entry
++	sealed       map[string]bool
++	gen          map[string]uint64
++	cancels      map[string]map[*int]context.CancelFunc
++	passes       map[string]bool
++	running      int
++	lastUnmarked map[string]time.Time
++	idleRunning  bool
++	wg           sync.WaitGroup
++}
++
++// Options are what tests replace. A zero field keeps the default.
++type Options struct {
++	Now    func() time.Time
++	Sleep  func(ctx context.Context, d time.Duration) bool
++	Client *http.Client
++}
++
++// New returns a Sealer for cfg.
++func New(cfg Config, o Options) *Sealer {
++	s := &Sealer{
++		cfg:          cfg,
++		now:          o.Now,
++		sleep:        o.Sleep,
++		client:       o.Client,
++		keys:         map[[sha256.Size]byte]*entry{},
++		sealed:       map[string]bool{},
++		gen:          map[string]uint64{},
++		cancels:      map[string]map[*int]context.CancelFunc{},
++		passes:       map[string]bool{},
++		lastUnmarked: map[string]time.Time{},
++	}
++	if s.now == nil {
++		s.now = time.Now
++	}
++	if s.sleep == nil {
++		s.sleep = sleepCtx
++	}
++	if s.client == nil {
++		s.client = &http.Client{}
++	}
++	s.cfg.VaultURL = strings.TrimRight(s.cfg.VaultURL, "/")
++	return s
++}
++
++func sleepCtx(ctx context.Context, d time.Duration) bool {
++	t := time.NewTimer(d)
++	defer t.Stop()
++	select {
++	case <-ctx.Done():
++		return false
++	case <-t.C:
++		return true
++	}
++}
++
++var current atomic.Pointer[Sealer]
++
++// Use installs s as the process's Sealer (nil removes it) and returns the one
++// it replaced.
++func Use(s *Sealer) *Sealer { return current.Swap(s) }
++
++// Current returns the process's Sealer, or nil.
++func Current() *Sealer { return current.Load() }
++
++// Off reports whether s seals nothing. A nil Sealer is off.
++func (s *Sealer) Off() bool { return s == nil || s.cfg.Off }
++
++func tokenHash(token string) [sha256.Size]byte { return sha256.Sum256([]byte(token)) }
++
++// Gen returns clientID's counter, which Forget bumps.
++func (s *Sealer) Gen(clientID string) uint64 {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.gen[clientID]
++}
++
++// IsSealedAccount reports whether clientID is in the sealed set: its vault
++// entry records that its seal pass finished, so a row without the magic fails
++// closed. Read at each check, never copied.
++func (s *Sealer) IsSealedAccount(clientID string) bool {
++	if s == nil {
++		return false
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.sealed[clientID]
++}
++
++// markIfCurrent puts clientID in the sealed set, unless a Forget or a wipe has
++// bumped its counter since gen was read.
++func (s *Sealer) markIfCurrent(clientID string, gen uint64) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.gen[clientID] != gen {
++		return false
++	}
++	s.sealed[clientID] = true
++	return true
++}
++
++// cached returns a copy of the token's key and its account's counter, when an
++// unexpired entry for clientID holds it.
++func (s *Sealer) cached(token, clientID string) ([]byte, uint64, bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	e := s.keys[tokenHash(token)]
++	if e == nil || e.clientID != clientID || !s.now().Before(e.expires) {
++		return nil, 0, false
++	}
++	return bytes.Clone(e.key), s.gen[clientID], true
++}
++
++// KeyFor returns the data key for a request's token and ClientID, from the
++// cache or from identity's /vault/unwrap, with the account's counter as it was
++// when the request began. The key returned is the caller's own copy.
++func (s *Sealer) KeyFor(ctx context.Context, token, clientID string) ([]byte, uint64, Outcome) {
++	if key, gen, ok := s.cached(token, clientID); ok {
++		return key, gen, KeyOK
++	}
++	// An answer that began before a Forget is not cached; identity is asked
++	// once more.
++	for range 2 {
++		gen := s.Gen(clientID)
++		key, life, sealed, out := s.unwrap(ctx, token, clientID)
++		if out != KeyOK {
++			return nil, 0, out
++		}
++		s.mu.Lock()
++		if s.gen[clientID] != gen {
++			s.mu.Unlock()
++			clear(key)
++			continue
++		}
++		h := tokenHash(token)
++		if old := s.keys[h]; old != nil {
++			clear(old.key)
++		}
++		s.keys[h] = &entry{clientID: clientID, key: bytes.Clone(key), expires: s.now().Add(life)}
++		if sealed {
++			s.sealed[clientID] = true
++		}
++		s.mu.Unlock()
++		return key, gen, KeyOK
++	}
++	log.Error().Str("clientID", clientID).Msg("ngp seal: account forgotten twice during unwrap")
++	return nil, 0, KeyUnavailable
++}
++
++type unwrapAnswer struct {
++	ClientID  string `json:"client_id"`
++	Key       string `json:"key"`
++	ExpiresIn int64  `json:"expires_in"`
++	Sealed    bool   `json:"sealed"`
++}
++
++type errorAnswer struct {
++	Error string `json:"error"`
++}
++
++// post sends one JSON call to identity's vault and returns the status and at
++// most maxAnswerBytes of the answer. err is set only when there was no answer.
++func (s *Sealer) post(ctx context.Context, path, authorization string, body any, timeout time.Duration) (int, []byte, error) {
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	b, err := json.Marshal(body)
++	if err != nil {
++		return 0, nil, err
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.VaultURL+path, bytes.NewReader(b))
++	if err != nil {
++		return 0, nil, err
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", authorization)
++	rsp, err := s.client.Do(req)
++	if err != nil {
++		return 0, nil, err
++	}
++	defer rsp.Body.Close()
++	out, err := io.ReadAll(io.LimitReader(rsp.Body, maxAnswerBytes))
++	if err != nil {
++		return 0, nil, err
++	}
++	return rsp.StatusCode, out, nil
++}
++
++func errorWord(body []byte) string {
++	var e errorAnswer
++	_ = json.Unmarshal(body, &e)
++	return e.Error
++}
++
++// unwrap asks identity for the token's key. Identity's 401 "internal" means
++// the two containers disagree on VAULT_INTERNAL_SECRET: 503 and an error in
++// the log, never a 401 that tells every browser its sign-in is bad. Any other
++// 401 and every 403 is a refusal; anything else is unavailable.
++func (s *Sealer) unwrap(ctx context.Context, token, clientID string) ([]byte, time.Duration, bool, Outcome) {
++	status, body, err := s.post(ctx, "/vault/unwrap", "Bearer "+s.cfg.InternalSecret,
++		map[string]string{"token": token}, UnwrapTimeout)
++	switch {
++	case err != nil:
++		log.Error().Str("clientID", clientID).Msg("ngp seal: identity's vault did not answer")
++		return nil, 0, false, KeyUnavailable
++	case status == http.StatusUnauthorized && errorWord(body) == "internal":
++		log.Error().Str("clientID", clientID).
++			Msg("ngp seal: identity refused go-sync's VAULT_INTERNAL_SECRET; the two containers disagree")
++		return nil, 0, false, KeyUnavailable
++	case status == http.StatusUnauthorized || status == http.StatusForbidden:
++		log.Info().Str("clientID", clientID).Int("status", status).Str("error", errorWord(body)).
++			Msg("ngp seal: identity refused the token")
++		return nil, 0, false, KeyRefused
++	case status != http.StatusOK:
++		log.Error().Str("clientID", clientID).Int("status", status).Msg("ngp seal: identity's vault is unavailable")
++		return nil, 0, false, KeyUnavailable
++	}
++	var a unwrapAnswer
++	if err := json.Unmarshal(body, &a); err != nil {
++		log.Error().Str("clientID", clientID).Msg("ngp seal: unwrap answer is not JSON")
++		return nil, 0, false, KeyUnavailable
++	}
++	key, err := base64.StdEncoding.DecodeString(a.Key)
++	a.Key = ""
++	clear(body)
++	if err != nil || len(key) != KeySize || a.ClientID != clientID || a.ExpiresIn <= 0 {
++		clear(key)
++		log.Error().Str("clientID", clientID).Msg("ngp seal: unwrap answer does not check out")
++		return nil, 0, false, KeyUnavailable
++	}
++	life := min(time.Duration(a.ExpiresIn)*time.Second, MaxKeyLife)
++	return key, life, a.Sealed, KeyOK
++}
++
++// keyExpiry returns when the token's cache entry lapses, if it has one.
++func (s *Sealer) keyExpiry(token, clientID string) (time.Time, bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	e := s.keys[tokenHash(token)]
++	if e == nil || e.clientID != clientID {
++		return time.Time{}, false
++	}
++	return e.expires, true
++}
++
++// Sweep zeroes and drops every expired entry.
++func (s *Sealer) Sweep() int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	now, n := s.now(), 0
++	for h, e := range s.keys {
++		if !now.Before(e.expires) {
++			clear(e.key)
++			delete(s.keys, h)
++			n++
++		}
++	}
++	return n
++}
++
++// SweepLoop runs Sweep each minute until ctx ends.
++func (s *Sealer) SweepLoop(ctx context.Context) {
++	t := time.NewTicker(SweepEvery)
++	defer t.Stop()
++	for {
++		select {
++		case <-ctx.Done():
++			return
++		case <-t.C:
++			s.Sweep()
++		}
++	}
++}
++
++// Forget zeroes and drops every cached key of clientID, bumps its counter so
++// no unwrap or mark already on its way lands, and cancels its passes. It
++// leaves the sealed set alone: a removed device leaves its account sealed. It
++// returns how many entries it dropped. A nil Sealer forgets nothing.
++func (s *Sealer) Forget(clientID string) int {
++	if s == nil {
++		return 0
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	n := 0
++	for h, e := range s.keys {
++		if e.clientID == clientID {
++			clear(e.key)
++			delete(s.keys, h)
++			n++
++		}
++	}
++	s.gen[clientID]++
++	for _, cancel := range s.cancels[clientID] {
++		cancel()
++	}
++	return n
++}
++
++// Wiped is Forget, then the removal of clientID from the sealed set, as its
++// own step. Only the account wipe calls it: a person who deletes their account
++// and signs in again has the same ClientID, and starts unsealed and unmarked.
++func (s *Sealer) Wiped(clientID string) {
++	if s == nil {
++		return
++	}
++	s.Forget(clientID)
++	s.mu.Lock()
++	delete(s.sealed, clientID)
++	delete(s.lastUnmarked, clientID)
++	s.mu.Unlock()
++}
++
++// track registers cancel as work on clientID that Forget cancels, and returns
++// the function that unregisters it.
++func (s *Sealer) track(clientID string, cancel context.CancelFunc) func() {
++	id := new(int)
++	s.mu.Lock()
++	if s.cancels[clientID] == nil {
++		s.cancels[clientID] = map[*int]context.CancelFunc{}
++	}
++	s.cancels[clientID][id] = cancel
++	s.mu.Unlock()
++	return func() {
++		s.mu.Lock()
++		delete(s.cancels[clientID], id)
++		if len(s.cancels[clientID]) == 0 {
++			delete(s.cancels, clientID)
++		}
++		s.mu.Unlock()
++	}
++}
++
++// Wait blocks until every pass this Sealer started has ended. For tests and a
++// clean shutdown.
++func (s *Sealer) Wait() { s.wg.Wait() }
++
++// CachedEntries returns how many unexpired keys clientID has in the cache.
++func (s *Sealer) CachedEntries(clientID string) int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	n := 0
++	for _, e := range s.keys {
++		if e.clientID == clientID && s.now().Before(e.expires) {
++			n++
++		}
++	}
++	return n
++}
+diff --git a/ngpseal/keys_test.go b/ngpseal/keys_test.go
+new file mode 100644
+index 0000000..c5d3571
+--- /dev/null
++++ b/ngpseal/keys_test.go
+@@ -0,0 +1,240 @@
++package ngpseal
++
++// The key cache, the sealed set and the counter, with a stepped clock and a
++// stand-in identity. No DynamoDB.
++
++import (
++	"bytes"
++	"context"
++	"testing"
++	"time"
++
++	"github.com/brave/go-sync/auth"
++)
++
++func keyFor(t *testing.T, s *Sealer, token string) ([]byte, Outcome) {
++	t.Helper()
++	key, _, out := s.KeyFor(context.Background(), token, auth.ClientIDForAccount(subOf(token)))
++	return key, out
++}
++
++func TestNGPUnitCacheLifetime(t *testing.T) {
++	si := NewStandIn()
++	defer si.Close()
++	clock := NewClock()
++	s := SealerFor(si, clock)
++	tok := Mint("x:1", 1)
++
++	if _, out := keyFor(t, s, tok); out != KeyOK {
++		t.Fatalf("outcome %v", out)
++	}
++	clock.Advance(14 * time.Minute)
++	if _, out := keyFor(t, s, tok); out != KeyOK {
++		t.Fatalf("outcome %v", out)
++	}
++	if n := len(si.CallsTo("/vault/unwrap")); n != 1 {
++		t.Fatalf("%d unwrap calls inside 15 minutes, want 1", n)
++	}
++	clock.Advance(time.Minute + time.Second) // 15 minutes and 1 second
++	if _, out := keyFor(t, s, tok); out != KeyOK {
++		t.Fatalf("outcome %v", out)
++	}
++	if n := len(si.CallsTo("/vault/unwrap")); n != 2 {
++		t.Fatalf("%d unwrap calls past 15 minutes, want 2", n)
++	}
++
++	// expires_in 60 is honoured: identity is asked again at 61 seconds.
++	si.Expires = 60
++	tok2 := Mint("x:2", 2)
++	keyFor(t, s, tok2)
++	clock.Advance(59 * time.Second)
++	keyFor(t, s, tok2)
++	clock.Advance(2 * time.Second)
++	keyFor(t, s, tok2)
++	if n := len(si.CallsTo("/vault/unwrap")); n != 4 {
++		t.Fatalf("%d unwrap calls, want 4", n)
++	}
++	// And 900 is the most, whatever identity says.
++	si.Expires = 100000
++	tok3 := Mint("x:3", 3)
++	keyFor(t, s, tok3)
++	clock.Advance(MaxKeyLife)
++	keyFor(t, s, tok3)
++	if n := len(si.CallsTo("/vault/unwrap")); n != 6 {
++		t.Fatalf("%d unwrap calls, want 6", n)
++	}
++}
++
++func TestNGPUnitSweepZeroes(t *testing.T) {
++	si := NewStandIn()
++	defer si.Close()
++	clock := NewClock()
++	s := SealerFor(si, clock)
++	tok := Mint("x:1", 1)
++	keyFor(t, s, tok)
++	s.mu.Lock()
++	held := s.keys[tokenHash(tok)].key
++	s.mu.Unlock()
++	if bytes.Equal(held, make([]byte, KeySize)) {
++		t.Fatal("cached key is zero before the sweep")
++	}
++	if n := s.Sweep(); n != 0 {
++		t.Fatalf("swept %d live entries", n)
++	}
++	clock.Advance(MaxKeyLife)
++	if n := s.Sweep(); n != 1 {
++		t.Fatalf("swept %d, want 1", n)
++	}
++	if !bytes.Equal(held, make([]byte, KeySize)) {
++		t.Fatal("a swept key's bytes are not zero")
++	}
++}
++
++// What identity answers, and what the device gets for it.
++func TestNGPUnitUnwrapAnswers(t *testing.T) {
++	cases := []struct {
++		name   string
++		status int
++		body   string
++		want   Outcome
++	}{
++		{"500", 500, `{"error":"unavailable"}`, KeyUnavailable},
++		{"503", 503, `{"error":"unavailable"}`, KeyUnavailable},
++		{"400", 400, `{"error":"request"}`, KeyUnavailable},
++		{"401 token", 401, `{"error":"token"}`, KeyRefused},
++		{"401 no body", 401, ``, KeyRefused},
++		{"403 account", 403, `{"error":"account"}`, KeyRefused},
++		{"403 device", 403, `{"error":"device"}`, KeyRefused},
++		{"403 legacy", 403, `{"error":"legacy"}`, KeyRefused},
++		{"401 internal", 401, `{"error":"internal"}`, KeyUnavailable},
++		{"31-byte key", 200, `{"client_id":"CID","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","expires_in":900,"sealed":false}`, KeyUnavailable},
++		{"other client_id", 200, `{"client_id":"` + auth.ClientIDForAccount("x:other") + `","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","expires_in":900}`, KeyUnavailable},
++		{"expires_in 0", 200, `{"client_id":"CID","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","expires_in":0}`, KeyUnavailable},
++		{"not JSON", 200, `nope`, KeyUnavailable},
++		{"good", 200, `{"client_id":"CID","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","expires_in":900}`, KeyOK},
++	}
++	tok := Mint("x:1", 1)
++	cid := auth.ClientIDForAccount("x:1")
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			si := NewStandIn()
++			defer si.Close()
++			body := bytes.ReplaceAll([]byte(c.body), []byte("CID"), []byte(cid))
++			si.Answer = func(Call) (int, string) { return c.status, string(body) }
++			s := SealerFor(si, NewClock())
++			if _, out := keyFor(t, s, tok); out != c.want {
++				t.Fatalf("outcome %v, want %v", out, c.want)
++			}
++			want := 0
++			if c.want == KeyOK {
++				want = 1
++			}
++			if n := s.CachedEntries(cid); n != want {
++				t.Fatalf("%d cached, want %d", n, want)
++			}
++		})
++	}
++	t.Run("unreachable", func(t *testing.T) {
++		si := NewStandIn()
++		s := SealerFor(si, NewClock())
++		si.Close()
++		if _, out := keyFor(t, s, tok); out != KeyUnavailable {
++			t.Fatalf("outcome %v", out)
++		}
++	})
++}
++
++func TestNGPUnitForgetDropsOneAccount(t *testing.T) {
++	si := NewStandIn()
++	defer si.Close()
++	s := SealerFor(si, NewClock())
++	a1, a2, b := Mint("x:a", 1), Mint("x:a", 2), Mint("x:b", 3)
++	for _, tok := range []string{a1, a2, b} {
++		keyFor(t, s, tok)
++	}
++	if n := s.Forget(auth.ClientIDForAccount("x:a")); n != 2 {
++		t.Fatalf("forgot %d, want 2", n)
++	}
++	if s.CachedEntries(auth.ClientIDForAccount("x:a")) != 0 || s.CachedEntries(auth.ClientIDForAccount("x:b")) != 1 {
++		t.Fatal("forget dropped the wrong entries")
++	}
++	var nilSealer *Sealer
++	if nilSealer.Forget("x") != 0 {
++		t.Fatal("a nil Sealer forgot something")
++	}
++	nilSealer.Wiped("x")
++}
++
++// An unwrap held open while a forget runs is not cached; identity is asked
++// once more.
++func TestNGPUnitForgetBeatsUnwrapInFlight(t *testing.T) {
++	si := NewStandIn()
++	defer si.Close()
++	s := SealerFor(si, NewClock())
++	tok := Mint("x:1", 1)
++	cid := auth.ClientIDForAccount("x:1")
++	arrived, release := make(chan struct{}), make(chan struct{})
++	first := true
++	si.OnUnwrap = func(Call) {
++		if first {
++			first = false
++			close(arrived)
++			<-release
++		}
++	}
++	done := make(chan Outcome)
++	go func() { _, out := keyFor(t, s, tok); done <- out }()
++	<-arrived
++	s.Forget(cid)
++	close(release)
++	if out := <-done; out != KeyOK {
++		t.Fatalf("outcome %v", out)
++	}
++	if n := len(si.CallsTo("/vault/unwrap")); n != 2 {
++		t.Fatalf("%d unwrap calls, want 2: the answer from before the forget was cached", n)
++	}
++}
++
++func TestNGPUnitSealedSet(t *testing.T) {
++	si := NewStandIn()
++	defer si.Close()
++	s := SealerFor(si, NewClock())
++	tok := Mint("x:1", 1)
++	cid := auth.ClientIDForAccount("x:1")
++
++	keyFor(t, s, tok)
++	if s.IsSealedAccount(cid) {
++		t.Fatal("sealed before any mark")
++	}
++	si.mu.Lock()
++	si.Marked[cid] = true
++	si.mu.Unlock()
++	s.Forget(cid)
++	keyFor(t, s, tok) // unwrap answers sealed: true
++	if !s.IsSealedAccount(cid) {
++		t.Fatal("sealed: true did not put the account in the set")
++	}
++	// A later unwrap answering false does not take it out.
++	si.mu.Lock()
++	si.Marked[cid] = false
++	si.mu.Unlock()
++	s.Forget(cid)
++	keyFor(t, s, tok)
++	if !s.IsSealedAccount(cid) {
++		t.Fatal("sealed: false took the account out of the set")
++	}
++	// Forget leaves it; Wiped removes it.
++	s.Forget(cid)
++	if !s.IsSealedAccount(cid) {
++		t.Fatal("Forget took the account out of the set")
++	}
++	gen := s.Gen(cid)
++	s.Wiped(cid)
++	if s.IsSealedAccount(cid) {
++		t.Fatal("Wiped left the account in the set")
++	}
++	// A mark answer from before the wipe does not put it back.
++	if s.markIfCurrent(cid, gen) || s.IsSealedAccount(cid) {
++		t.Fatal("a mark from before the wipe landed")
++	}
++}
+diff --git a/ngpseal/ngpseal_integration_test.go b/ngpseal/ngpseal_integration_test.go
+new file mode 100644
+index 0000000..a080a7e
+--- /dev/null
++++ b/ngpseal/ngpseal_integration_test.go
+@@ -0,0 +1,1291 @@
++package ngpseal_test
++
++// The sync data lock against DynamoDB and Redis, through SyncRouter and the
++// admin listener, with a stand-in identity:
++//   docker compose --profile test run --rm gosync-test   (ngp-sync repository)
++// The suite installs its own Sealer, so it seals whatever NGP_SEAL says.
++
++import (
++	"bytes"
++	"context"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"sort"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/aws/aws-sdk-go-v2/aws"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
++	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
++	"github.com/redis/go-redis/v9"
++	"github.com/rs/zerolog"
++	"github.com/rs/zerolog/log"
++	"github.com/stretchr/testify/suite"
++	"google.golang.org/protobuf/proto"
++
++	"github.com/brave/go-sync/auth"
++	"github.com/brave/go-sync/auth/authtest"
++	"github.com/brave/go-sync/cache"
++	"github.com/brave/go-sync/controller"
++	"github.com/brave/go-sync/datastore"
++	"github.com/brave/go-sync/datastore/datastoretest"
++	"github.com/brave/go-sync/ngpadmin"
++	"github.com/brave/go-sync/ngpseal"
++	"github.com/brave/go-sync/schema/protobuf/sync_pb"
++	syncContext "github.com/brave/go-sync/synccontext"
++)
++
++const (
++	bookmarks = 32904
++	nigori    = 47745
++	history   = datastore.HistoryTypeID
++)
++
++type SealSuite struct {
++	suite.Suite
++	dynamo *datastore.Dynamo
++	cache  *cache.Cache
++	redis  *redis.Client
++	si     *ngpseal.StandIn
++	sealer *ngpseal.Sealer
++	clock  *ngpseal.Clock
++	store  ngpseal.Store // what requests find in their context; s.dynamo unless a test faults it
++	sync   http.Handler
++	admin  http.Handler
++}
++
++func TestSealSuite(t *testing.T) {
++	suite.Run(t, new(SealSuite))
++}
++
++func (s *SealSuite) SetupSuite() {
++	datastore.Table = "client-entity-test-ngp-seal" //nolint:reassign // acceptable for tests
++	var err error
++	s.dynamo, err = datastore.NewDynamo()
++	s.Require().NoError(err)
++	s.cache = cache.NewCache(cache.NewRedisClient())
++	s.redis = redis.NewClient(&redis.Options{Addr: os.Getenv("REDIS_URL")})
++}
++
++func (s *SealSuite) SetupTest() {
++	s.T().Setenv("SYNC_JWT_SECRET", ngpseal.TestJWTSecret)
++	s.T().Setenv("SYNC_ADMIN_SECRET", ngpseal.TestAdminSecret)
++	s.Require().NoError(datastoretest.ResetTable(s.dynamo))
++	s.Require().NoError(s.cache.FlushAll(context.Background()))
++	s.si = ngpseal.NewStandIn()
++	s.rebuild(nil, nil)
++}
++
++func (s *SealSuite) TearDownTest() {
++	if s.sealer != nil {
++		s.sealer.Wait()
++	}
++	ngpseal.Use(nil)
++	s.si.Close()
++	s.Require().NoError(datastoretest.DeleteTable(s.dynamo))
++}
++
++// rebuild installs a new Sealer on clock (nil: the real clock) and builds the
++// routers again. store, when not nil, is what requests and the admin
++// listener find instead of the table itself.
++func (s *SealSuite) rebuild(clock *ngpseal.Clock, store ngpseal.Store) {
++	if s.sealer != nil {
++		s.sealer.Wait()
++	}
++	s.clock = clock
++	s.sealer = ngpseal.SealerFor(s.si, clock)
++	ngpseal.Use(s.sealer)
++	s.store = s.dynamo
++	if store != nil {
++		s.store = store
++	}
++	s.sync = controller.SyncRouter(s.cache, s.dynamo)
++	var reason string
++	s.admin, reason = ngpadmin.NewHandler(s.store.(ngpadmin.Store), s.cache, time.Now)
++	s.Require().NotNil(s.admin, reason)
++}
++
++// --- requests ---
++
++func (s *SealSuite) command(token string, msg *sync_pb.ClientToServerMessage) (int, []byte, *sync_pb.ClientToServerResponse) {
++	body, err := proto.Marshal(msg)
++	s.Require().NoError(err)
++	ctx := context.WithValue(context.Background(), syncContext.ContextKeyDatastore, s.store)
++	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/command/", bytes.NewReader(body))
++	req.Header.Set("Authorization", "Bearer "+token)
++	rec := httptest.NewRecorder()
++	s.sync.ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		return rec.Code, rec.Body.Bytes(), nil
++	}
++	rsp := &sync_pb.ClientToServerResponse{}
++	s.Require().NoError(proto.Unmarshal(rec.Body.Bytes(), rsp))
++	return rec.Code, rec.Body.Bytes(), rsp
++}
++
++func getUpdates(origin sync_pb.SyncEnums_GetUpdatesOrigin, markers map[int32][]byte) *sync_pb.ClientToServerMessage {
++	contents := sync_pb.ClientToServerMessage_GET_UPDATES
++	var pms []*sync_pb.DataTypeProgressMarker
++	for _, dt := range []int32{nigori, bookmarks, int32(history)} {
++		pms = append(pms, &sync_pb.DataTypeProgressMarker{DataTypeId: aws.Int32(dt), Token: markers[dt]})
++	}
++	return &sync_pb.ClientToServerMessage{
++		MessageContents: &contents,
++		Share:           aws.String(""),
++		GetUpdates: &sync_pb.GetUpdatesMessage{
++			FetchFolders: aws.Bool(true), FromProgressMarker: pms, GetUpdatesOrigin: &origin,
++		},
++	}
++}
++
++func commit(entries ...*sync_pb.SyncEntity) *sync_pb.ClientToServerMessage {
++	contents := sync_pb.ClientToServerMessage_COMMIT
++	return &sync_pb.ClientToServerMessage{
++		MessageContents: &contents,
++		Share:           aws.String(""),
++		Commit:          &sync_pb.CommitMessage{Entries: entries, CacheGuid: aws.String("ngp-seal-test-guid")},
++	}
++}
++
++func bookmarkSpecifics(url, title string) *sync_pb.EntitySpecifics {
++	return &sync_pb.EntitySpecifics{SpecificsVariant: &sync_pb.EntitySpecifics_Bookmark{Bookmark: &sync_pb.BookmarkSpecifics{
++		Url: aws.String(url), LegacyCanonicalizedTitle: aws.String(title),
++	}}}
++}
++
++func marshal(sp *sync_pb.EntitySpecifics) []byte {
++	b, err := proto.Marshal(sp)
++	if err != nil {
++		panic(err)
++	}
++	return b
++}
++
++func newBookmark(id, title, url string) *sync_pb.SyncEntity {
++	return &sync_pb.SyncEntity{
++		IdString: aws.String(id), Name: aws.String(title), NonUniqueName: aws.String(title),
++		Version: aws.Int64(0), Deleted: aws.Bool(false), Folder: aws.Bool(false),
++		Specifics: bookmarkSpecifics(url, title),
++	}
++}
++
++func (s *SealSuite) gu(token string) (int, []byte, *sync_pb.ClientToServerResponse) {
++	return s.command(token, getUpdates(sync_pb.SyncEnums_PERIODIC, nil))
++}
++
++func (s *SealSuite) okGU(token string, origin sync_pb.SyncEnums_GetUpdatesOrigin) *sync_pb.ClientToServerResponse {
++	code, body, rsp := s.command(token, getUpdates(origin, nil))
++	s.Require().Equal(http.StatusOK, code, string(body))
++	s.Require().Equal(sync_pb.SyncEnums_SUCCESS, rsp.GetErrorCode())
++	return rsp
++}
++
++func entitiesByID(rsp *sync_pb.ClientToServerResponse) map[string]*sync_pb.SyncEntity {
++	out := map[string]*sync_pb.SyncEntity{}
++	for _, e := range rsp.GetGetUpdates().GetEntries() {
++		out[e.GetIdString()] = e
++	}
++	return out
++}
++
++// --- the table ---
++
++// row is a sync entity as go-sync would have written it before the lock.
++func row(clientID, id string, dt int, name string, specifics []byte, mtime int64) *datastore.SyncEntity {
++	return &datastore.SyncEntity{
++		ClientID: clientID, ID: id, Version: aws.Int64(1), Mtime: aws.Int64(mtime), Ctime: aws.Int64(mtime),
++		Name: aws.String(name), NonUniqueName: aws.String(name), Specifics: specifics, DataType: aws.Int(dt),
++		Folder: aws.Bool(false), Deleted: aws.Bool(false),
++		DataTypeMtime: aws.String(fmt.Sprintf("%d#%d", dt, mtime)),
++	}
++}
++
++// seedPlain writes n bookmark rows without the magic, straight to the table.
++func (s *SealSuite) seedPlain(clientID, prefix string, n int) {
++	base := time.Now().UnixMilli() - 100000
++	for i := range n {
++		id := fmt.Sprintf("%s%04d", prefix, i)
++		_, err := s.dynamo.InsertSyncEntity(context.Background(),
++			row(clientID, id, bookmarks, "title "+id, marshal(bookmarkSpecifics("https://ngp.one/"+id, "title "+id)), base+int64(i)))
++		s.Require().NoError(err)
++	}
++}
++
++// seedSealed writes n sealed bookmark rows with key, straight to the table.
++func (s *SealSuite) seedSealed(clientID, prefix string, n int, key []byte) {
++	base := time.Now().UnixMilli() - 200000
++	for i := range n {
++		id := fmt.Sprintf("%s%04d", prefix, i)
++		e := row(clientID, id, bookmarks, "title "+id, marshal(bookmarkSpecifics("https://ngp.one/"+id, "title "+id)), base+int64(i))
++		sealed, err := ngpseal.Seal(key, e)
++		s.Require().NoError(err)
++		_, err = s.dynamo.InsertSyncEntity(context.Background(), sealed)
++		s.Require().NoError(err)
++	}
++}
++
++type item = map[string]types.AttributeValue
++
++// snapshot is every item of the table, in key order.
++func (s *SealSuite) snapshot() []item {
++	var items []item
++	in := &dynamodb.ScanInput{TableName: aws.String(datastore.Table), ConsistentRead: aws.Bool(true)}
++	for {
++		out, err := s.dynamo.Scan(context.Background(), in)
++		s.Require().NoError(err)
++		items = append(items, out.Items...)
++		if len(out.LastEvaluatedKey) == 0 {
++			break
++		}
++		in.ExclusiveStartKey = out.LastEvaluatedKey
++	}
++	key := func(it item) string {
++		return it["ClientID"].(*types.AttributeValueMemberS).Value + "\x00" + it["ID"].(*types.AttributeValueMemberS).Value
++	}
++	sort.Slice(items, func(i, j int) bool { return key(items[i]) < key(items[j]) })
++	return items
++}
++
++func (s *SealSuite) partition(clientID string) []item {
++	var out []item
++	for _, it := range s.snapshot() {
++		if it["ClientID"].(*types.AttributeValueMemberS).Value == clientID {
++			out = append(out, it)
++		}
++	}
++	return out
++}
++
++func (s *SealSuite) entity(clientID, id string) *datastore.SyncEntity {
++	e, found, err := s.dynamo.NGPGetRow(context.Background(), clientID, id)
++	s.Require().NoError(err)
++	s.Require().True(found, id)
++	return e
++}
++
++func valueBytes(v types.AttributeValue) [][]byte {
++	switch v := v.(type) {
++	case *types.AttributeValueMemberS:
++		return [][]byte{[]byte(v.Value)}
++	case *types.AttributeValueMemberB:
++		return [][]byte{v.Value}
++	case *types.AttributeValueMemberN:
++		return [][]byte{[]byte(v.Value)}
++	case *types.AttributeValueMemberL:
++		var out [][]byte
++		for _, x := range v.Value {
++			out = append(out, valueBytes(x)...)
++		}
++		return out
++	case *types.AttributeValueMemberM:
++		var out [][]byte
++		for _, x := range v.Value {
++			out = append(out, valueBytes(x)...)
++		}
++		return out
++	}
++	return nil
++}
++
++// everything is every attribute of every item, and every Redis key and value.
++func (s *SealSuite) everything() [][]byte {
++	var out [][]byte
++	for _, it := range s.snapshot() {
++		for k, v := range it {
++			out = append(out, []byte(k))
++			out = append(out, valueBytes(v)...)
++		}
++	}
++	ctx := context.Background()
++	keys, err := s.redis.Keys(ctx, "*").Result()
++	s.Require().NoError(err)
++	for _, k := range keys {
++		out = append(out, []byte(k))
++		if v, err := s.redis.Get(ctx, k).Bytes(); err == nil {
++			out = append(out, v)
++		}
++		if h, err := s.redis.HGetAll(ctx, k).Result(); err == nil {
++			for a, b := range h {
++				out = append(out, []byte(a), []byte(b))
++			}
++		}
++	}
++	return out
++}
++
++func (s *SealSuite) assertNowhere(blobs [][]byte, needles map[string][]byte) {
++	for name, n := range needles {
++		for _, b := range blobs {
++			s.Require().False(bytes.Contains(b, n), "%s found", name)
++		}
++	}
++}
++
++// captureLog sends go-sync's log to a buffer for the rest of the test.
++func (s *SealSuite) captureLog() *lockedBuffer {
++	buf := &lockedBuffer{}
++	old := log.Logger
++	log.Logger = zerolog.New(buf)
++	s.T().Cleanup(func() { log.Logger = old })
++	return buf
++}
++
++type lockedBuffer struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (l *lockedBuffer) Write(p []byte) (int, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.Write(p)
++}
++
++func (l *lockedBuffer) Bytes() []byte {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return bytes.Clone(l.b.Bytes())
++}
++
++// faultStore is the table with the in-place step and the page read faulted.
++type faultStore struct {
++	*datastore.Dynamo
++	mu         sync.Mutex
++	sealCalls  int
++	failFrom   int // the in-place step fails from this call on; 0 never
++	failOnly   int // the in-place step fails on this call only; 0 never
++	beforeSeal func(n int, row *datastore.SyncEntity)
++	onPage     func()
++}
++
++func (f *faultStore) NGPSealInPlace(ctx context.Context, row *datastore.SyncEntity, sealed []byte) (bool, error) {
++	f.mu.Lock()
++	f.sealCalls++
++	n, from, only, hook := f.sealCalls, f.failFrom, f.failOnly, f.beforeSeal
++	f.mu.Unlock()
++	if hook != nil {
++		hook(n, row)
++	}
++	if (from > 0 && n >= from) || n == only {
++		return false, fmt.Errorf("injected failure %d", n)
++	}
++	return f.Dynamo.NGPSealInPlace(ctx, row, sealed)
++}
++
++func (f *faultStore) NGPUnsealedPage(ctx context.Context, clientID string, start datastore.NGPPageKey) ([]datastore.SyncEntity, datastore.NGPPageKey, error) {
++	f.mu.Lock()
++	hook := f.onPage
++	f.mu.Unlock()
++	if hook != nil {
++		hook()
++	}
++	return f.Dynamo.NGPUnsealedPage(ctx, clientID, start)
++}
++
++func (f *faultStore) set(fn func()) {
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	fn()
++}
++
++func opens(key []byte, it *datastore.SyncEntity) (*ngpseal.Opened, bool) {
++	o, err := ngpseal.Open(key, it.ClientID, it.ID, it.Specifics)
++	return o, err == nil
++}
++
++// --- writes and reads ---
++
++func (s *SealSuite) TestWritesAreSealed() {
++	buf := s.captureLog()
++	account := "x:writer"
++	cid := auth.ClientIDForAccount(account)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	title, url := "NGP secret title 7d1c", "https://secret.example/7d1c"
++
++	s.okGU(tok, sync_pb.SyncEnums_NEW_CLIENT)
++	hist := &sync_pb.SyncEntity{
++		IdString: aws.String("h1"), ClientTagHash: aws.String("hist-tag-1"), Name: aws.String(title),
++		Version: aws.Int64(0), Specifics: &sync_pb.EntitySpecifics{SpecificsVariant: &sync_pb.EntitySpecifics_History{History: &sync_pb.HistorySpecifics{}}},
++	}
++	nig := &sync_pb.SyncEntity{
++		IdString: aws.String("n1"), Name: aws.String(title), Version: aws.Int64(0), Deleted: aws.Bool(false), Folder: aws.Bool(false),
++		Specifics: &sync_pb.EntitySpecifics{SpecificsVariant: &sync_pb.EntitySpecifics_Nigori{Nigori: &sync_pb.NigoriSpecifics{}}},
++	}
++	code, body, rsp := s.command(tok, commit(newBookmark("b1", title, url), hist, nig))
++	s.Require().Equal(http.StatusOK, code, string(body))
++	for _, e := range rsp.GetCommit().GetEntryresponse() {
++		s.Require().Equal(sync_pb.CommitResponse_SUCCESS, e.GetResponseType(), e.GetErrorMessage())
++	}
++	s.sealer.Wait()
++
++	var nonEntities []item
++	entities := 0
++	for _, it := range s.partition(cid) {
++		if _, ok := it["DataType"]; !ok {
++			nonEntities = append(nonEntities, it)
++			continue
++		}
++		entities++
++		sp, ok := it["Specifics"].(*types.AttributeValueMemberB)
++		s.Require().True(ok && ngpseal.IsSealed(sp.Value), "row %v not sealed", it["ID"])
++		s.Require().NotContains(it, "Name")
++		s.Require().NotContains(it, "NonUniqueName")
++	}
++	s.Require().GreaterOrEqual(entities, 4)
++	s.Require().NotEmpty(nonEntities)
++
++	// Neither the title nor the URL is anywhere in the table or in Redis.
++	s.assertNowhere(s.everything(), map[string][]byte{"title": []byte(title), "url": []byte(url)})
++
++	// The new account was marked at once, by one form-1 call with its token.
++	marks := s.si.CallsTo("/vault/sealed")
++	s.Require().Len(marks, 1)
++	s.Require().Equal(tok, marks[0].Body["token"])
++	s.Require().Equal("Bearer "+ngpseal.TestInternalSecret, marks[0].Auth)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++
++	// Tag, count and marker items are not touched by a pass.
++	s.Require().Equal(nonEntities, func() []item {
++		var out []item
++		for _, it := range s.partition(cid) {
++			if _, ok := it["DataType"]; !ok {
++				out = append(out, it)
++			}
++		}
++		return out
++	}())
++
++	// Reads are opened: a second device of the account gets the names and
++	// the specifics back.
++	tok2 := ngpseal.Mint(account, time.Now().Unix()+1)
++	got := entitiesByID(s.okGU(tok2, sync_pb.SyncEnums_PERIODIC))
++	var found *sync_pb.SyncEntity
++	for _, e := range got {
++		if e.GetName() == title && e.GetSpecifics().GetBookmark() != nil {
++			found = e
++		}
++	}
++	s.Require().NotNil(found, "the bookmark did not come back with its name")
++	s.Require().Equal(title, found.GetNonUniqueName())
++	s.Require().True(proto.Equal(bookmarkSpecifics(url, title), found.GetSpecifics()))
++
++	// The key appears in no item, no Redis key or value, and nowhere in the
++	// log; neither do the internal secret or the tokens.
++	key := s.si.KeyOf(cid)
++	s.Require().Len(key, ngpseal.KeySize)
++	forms := map[string][]byte{
++		"raw": key, "hex": []byte(hex.EncodeToString(key)),
++		"base64":       []byte(base64.StdEncoding.EncodeToString(key)),
++		"base64url":    []byte(base64.URLEncoding.EncodeToString(key)),
++		"base64rawurl": []byte(base64.RawURLEncoding.EncodeToString(key)),
++	}
++	s.assertNowhere(s.everything(), forms)
++	logged := buf.Bytes()
++	s.Require().NotEmpty(logged)
++	forms["internal secret"] = []byte(ngpseal.TestInternalSecret)
++	forms["token"] = []byte(tok)
++	forms["token 2"] = []byte(tok2)
++	forms["title"] = []byte(title)
++	s.assertNowhere([][]byte{logged}, forms)
++}
++
++// The same inserts and updates against the bare table under one ClientID and
++// through the wrapper under another read back equal.
++func (s *SealSuite) TestReadsMatchAnUnsealedGoSync() {
++	bare, sealedCID := auth.ClientIDForAccount("x:bare"), auth.ClientIDForAccount("x:sealed")
++	tok := ngpseal.Mint("x:sealed", time.Now().Unix())
++	key, gen, out := s.sealer.KeyFor(context.Background(), tok, sealedCID)
++	s.Require().Equal(ngpseal.KeyOK, out)
++	ctx := ngpseal.WithRequest(context.Background(), ngpseal.NewRequest(s.sealer, sealedCID, tok, gen, key, s.dynamo))
++	wrapped := ngpseal.Wrap(s.dynamo, false)
++
++	now := time.Now().UnixMilli() - 50000 // one time for both runs, so they compare equal
++	run := func(ds datastore.Datastore, ctx context.Context, cid string) {
++		spec := func(n int) []byte { return marshal(bookmarkSpecifics(fmt.Sprintf("https://ngp.one/%d", n), "t")) }
++		at := func(e *datastore.SyncEntity, v int64, mt int64) *datastore.SyncEntity {
++			e.Version, e.Mtime = aws.Int64(v), aws.Int64(mt)
++			e.DataTypeMtime = aws.String(fmt.Sprintf("%d#%d", *e.DataType, mt))
++			return e
++		}
++		must := func(conflict bool, err error) {
++			s.Require().NoError(err)
++			s.Require().False(conflict)
++		}
++		must(ds.InsertSyncEntity(ctx, row(cid, "b1", bookmarks, "Title one", spec(1), now)))
++		u := at(row(cid, "b1", bookmarks, "", spec(2), now), 2, now+1)
++		u.Name, u.NonUniqueName = nil, nil // no name sent: the stored ones stay
++		c, _, err := ds.UpdateSyncEntity(ctx, u, 1)
++		must(c, err)
++		u = at(row(cid, "b1", bookmarks, "", spec(3), now), 3, now+2) // an empty name is a name
++		u.NonUniqueName = nil
++		c, _, err = ds.UpdateSyncEntity(ctx, u, 2)
++		must(c, err)
++
++		t := row(cid, "b2", bookmarks, "Tagged", spec(4), now+3)
++		t.ClientDefinedUniqueTag = aws.String("client-tag-1")
++		must(ds.InsertSyncEntity(ctx, t))
++		d := at(row(cid, "b2", bookmarks, "Tagged", spec(5), now), 2, now+4)
++		d.Deleted, d.ClientDefinedUniqueTag = aws.Bool(true), aws.String("client-tag-1")
++		c, deleted, err := ds.UpdateSyncEntity(ctx, d, 1)
++		must(c, err)
++		s.Require().True(deleted)
++
++		h := row(cid, "h1", history, "History title", marshal(&sync_pb.EntitySpecifics{
++			SpecificsVariant: &sync_pb.EntitySpecifics_History{History: &sync_pb.HistorySpecifics{}}}), now+5)
++		h.ClientDefinedUniqueTag = aws.String("h1")
++		h.ExpirationTime = aws.Int64(time.Now().Unix() + 3600)
++		must(ds.InsertSyncEntity(ctx, h))
++		hu := at(row(cid, "h1", history, "", h.Specifics, now), 2, now+6)
++		hu.Name, hu.NonUniqueName = nil, nil
++		hu.ClientDefinedUniqueTag = aws.String("h1")
++		c, _, err = ds.UpdateSyncEntity(ctx, hu, 0)
++		must(c, err)
++	}
++	run(s.dynamo, context.Background(), bare)
++	run(wrapped, ctx, sealedCID)
++
++	for _, dt := range []int{bookmarks, history} {
++		_, a, err := s.dynamo.GetUpdatesForType(context.Background(), dt, 0, true, bare, 500)
++		s.Require().NoError(err)
++		_, b, err := wrapped.GetUpdatesForType(ctx, dt, 0, true, sealedCID, 500)
++		s.Require().NoError(err)
++		s.Require().NotEmpty(a)
++		for i := range a {
++			a[i].ClientID = ""
++		}
++		for i := range b {
++			b[i].ClientID = ""
++		}
++		s.Require().Equal(a, b, "data type %d", dt)
++	}
++	for _, it := range s.partition(sealedCID) {
++		if _, ok := it["DataType"]; ok {
++			s.Require().NotContains(it, "Name")
++		}
++	}
++}
++
++// --- rows from before the lock, and the mark ---
++
++func (s *SealSuite) TestPreLockRowsAreSealedInPlaceAndMarked() {
++	account := "x:prelock"
++	cid := auth.ClientIDForAccount(account)
++	s.seedPlain(cid, "b", 450)
++	before := map[string]*datastore.SyncEntity{}
++	for i := range 450 {
++		id := fmt.Sprintf("b%04d", i)
++		before[id] = s.entity(cid, id)
++	}
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	rsp := s.okGU(tok, sync_pb.SyncEnums_PERIODIC)
++	s.Require().Len(rsp.GetGetUpdates().GetEntries(), 450) // served as they are, before the mark
++	markers := map[int32][]byte{}
++	for _, pm := range rsp.GetGetUpdates().GetNewProgressMarker() {
++		markers[pm.GetDataTypeId()] = pm.GetToken()
++	}
++	s.sealer.Wait()
++
++	key := s.si.KeyOf(cid)
++	for id, old := range before {
++		e := s.entity(cid, id)
++		s.Require().True(ngpseal.IsSealed(e.Specifics), id)
++		s.Require().Nil(e.Name)
++		s.Require().Equal(*old.Version, *e.Version)
++		s.Require().Equal(*old.Mtime, *e.Mtime)
++		s.Require().Equal(*old.DataTypeMtime, *e.DataTypeMtime)
++		o, ok := opens(key, e)
++		s.Require().True(ok)
++		s.Require().Equal(old.Specifics, o.Specifics)
++		s.Require().Equal(*old.Name, *o.Name)
++	}
++	marks := s.si.CallsTo("/vault/sealed")
++	s.Require().Len(marks, 1)
++	s.Require().Equal(tok, marks[0].Body["token"])
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++
++	code, body, rsp := s.command(tok, getUpdates(sync_pb.SyncEnums_PERIODIC, markers))
++	s.Require().Equal(http.StatusOK, code, string(body))
++	s.Require().Empty(rsp.GetGetUpdates().GetEntries(), "sealing in place made a device download again")
++}
++
++func (s *SealSuite) TestAWalkFollowsTheSealedPrefixToTheEnd() {
++	account := "x:prefix"
++	cid := auth.ClientIDForAccount(account)
++	key := bytes.Repeat([]byte{3}, ngpseal.KeySize)
++	s.si.Keys[cid] = key
++	s.seedSealed(cid, "a", 200, key)
++	s.seedPlain(cid, "z", 1)
++
++	rows, next, err := s.dynamo.NGPUnsealedPage(context.Background(), cid, nil)
++	s.Require().NoError(err)
++	s.Require().Empty(rows)
++	s.Require().NotEmpty(next, "the first page is empty and says where the next starts")
++
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	s.okGU(tok, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().True(ngpseal.IsSealed(s.entity(cid, "z0000").Specifics))
++	s.Require().Len(s.si.CallsTo("/vault/sealed"), 1)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++}
++
++func (s *SealSuite) TestAKeyThatLapsesMidWalkMarksNothing() {
++	account := "x:lapse"
++	cid := auth.ClientIDForAccount(account)
++	key := bytes.Repeat([]byte{4}, ngpseal.KeySize)
++	s.si.Keys[cid] = key
++	s.seedSealed(cid, "a", 200, key)
++	s.seedPlain(cid, "z", 1)
++	clock := ngpseal.NewClock()
++	f := &faultStore{Dynamo: s.dynamo}
++	f.onPage = func() { clock.Advance(ngpseal.MaxKeyLife + time.Second) }
++	s.rebuild(clock, f)
++
++	s.okGU(ngpseal.Mint(account, time.Now().Unix()), sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().False(ngpseal.IsSealed(s.entity(cid, "z0000").Specifics))
++	s.Require().Empty(s.si.CallsTo("/vault/sealed"))
++	s.Require().False(s.sealer.IsSealedAccount(cid))
++}
++
++func (s *SealSuite) TestARowChangedMidPassKeepsItsNewValue() {
++	account := "x:changed"
++	cid := auth.ClientIDForAccount(account)
++	s.seedPlain(cid, "b", 3)
++	newSpec := marshal(bookmarkSpecifics("https://ngp.one/new", "new"))
++	f := &faultStore{Dynamo: s.dynamo}
++	f.beforeSeal = func(n int, r *datastore.SyncEntity) {
++		if n != 1 {
++			return
++		}
++		_, err := s.dynamo.UpdateItem(context.Background(), &dynamodb.UpdateItemInput{
++			TableName: aws.String(datastore.Table),
++			Key: item{
++				"ClientID": &types.AttributeValueMemberS{Value: r.ClientID},
++				"ID":       &types.AttributeValueMemberS{Value: r.ID},
++			},
++			UpdateExpression: aws.String("SET Specifics = :s, Version = :v"),
++			ExpressionAttributeValues: item{
++				":s": &types.AttributeValueMemberB{Value: newSpec},
++				":v": &types.AttributeValueMemberN{Value: "2"},
++			},
++		})
++		s.Require().NoError(err)
++	}
++	s.rebuild(nil, f)
++	s.okGU(ngpseal.Mint(account, time.Now().Unix()), sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++
++	e := s.entity(cid, "b0000")
++	o, ok := opens(s.si.KeyOf(cid), e)
++	s.Require().True(ok)
++	s.Require().Equal(newSpec, o.Specifics, "the pass overwrote a row changed under it")
++	s.Require().Equal(int64(2), *e.Version)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++}
++
++func (s *SealSuite) TestAFailingPassLeavesEveryRowWholeAndMarksNothing() {
++	account := "x:faulty"
++	cid := auth.ClientIDForAccount(account)
++	s.seedPlain(cid, "b", 250)
++	before := s.partition(cid)
++	clock := ngpseal.NewClock()
++	f := &faultStore{Dynamo: s.dynamo, failFrom: 100}
++	s.rebuild(clock, f)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++
++	s.okGU(tok, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	key := s.si.KeyOf(cid)
++	sealed := 0
++	for _, it := range before {
++		id := it["ID"].(*types.AttributeValueMemberS).Value
++		now := s.entity(cid, id)
++		if !ngpseal.IsSealed(now.Specifics) {
++			s.Require().Equal(it, s.partitionItem(cid, id), "row %s changed without being sealed", id)
++			continue
++		}
++		sealed++
++		o, ok := opens(key, now)
++		s.Require().True(ok)
++		s.Require().Equal(it["Specifics"].(*types.AttributeValueMemberB).Value, o.Specifics)
++	}
++	s.Require().Equal(99, sealed)
++	s.Require().Empty(s.si.CallsTo("/vault/sealed"))
++	s.Require().False(s.sealer.IsSealedAccount(cid))
++
++	// With the fault gone, the next request's pass finishes and marks.
++	f.set(func() { f.failFrom = 0 })
++	clock.Advance(ngpseal.PassRetryAfter + time.Second)
++	s.okGU(tok, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	n, err := s.dynamo.NGPCountUnsealed(context.Background(), cid)
++	s.Require().NoError(err)
++	s.Require().Zero(n)
++	s.Require().Len(s.si.CallsTo("/vault/sealed"), 1)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++}
++
++func (s *SealSuite) partitionItem(clientID, id string) item {
++	out, err := s.dynamo.GetItem(context.Background(), &dynamodb.GetItemInput{
++		TableName: aws.String(datastore.Table), ConsistentRead: aws.Bool(true),
++		Key: item{
++			"ClientID": &types.AttributeValueMemberS{Value: clientID},
++			"ID":       &types.AttributeValueMemberS{Value: id},
++		},
++	})
++	s.Require().NoError(err)
++	return out.Item
++}
++
++func (s *SealSuite) TestAnUpdateSealsAPreLockRowFirst() {
++	account := "x:update"
++	cid := auth.ClientIDForAccount(account)
++	s.seedPlain(cid, "b", 1)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	key, gen, out := s.sealer.KeyFor(context.Background(), tok, cid)
++	s.Require().Equal(ngpseal.KeyOK, out)
++	ctx := ngpseal.WithRequest(context.Background(), ngpseal.NewRequest(s.sealer, cid, tok, gen, key, s.dynamo))
++
++	newSpec := marshal(bookmarkSpecifics("https://ngp.one/updated", "updated"))
++	u := row(cid, "b0000", bookmarks, "", newSpec, time.Now().UnixMilli())
++	u.Version, u.Name, u.NonUniqueName = aws.Int64(2), nil, nil
++	conflict, _, err := ngpseal.Wrap(s.dynamo, false).UpdateSyncEntity(ctx, u, 1)
++	s.Require().NoError(err)
++	s.Require().False(conflict)
++
++	it := s.partitionItem(cid, "b0000")
++	s.Require().NotContains(it, "Name")
++	s.Require().NotContains(it, "NonUniqueName")
++	o, ok := opens(key, s.entity(cid, "b0000"))
++	s.Require().True(ok)
++	s.Require().Equal(newSpec, o.Specifics)
++	s.Require().Equal("title b0000", *o.Name)
++	s.Require().Equal("title b0000", *o.NonUniqueName)
++}
++
++// --- after the mark ---
++
++func (s *SealSuite) TestAfterTheMarkARowWithoutTheMagicFailsClosed() {
++	account := "x:marked"
++	cid := auth.ClientIDForAccount(account)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	rsp := s.okGU(tok, sync_pb.SyncEnums_NEW_CLIENT)
++	s.sealer.Wait()
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++	_ = rsp
++
++	s.seedPlain(cid, "p", 1) // written by something other than go-sync
++	before := s.snapshot()
++	code, body, _ := s.gu(tok)
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++	s.Require().Equal(before, s.snapshot())
++
++	upd := newBookmark("p0000", "", "https://ngp.one/x")
++	upd.Version, upd.Name, upd.NonUniqueName = aws.Int64(1), nil, nil
++	code, body, _ = s.command(tok, commit(upd))
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++	s.Require().Equal(before, s.snapshot())
++}
++
++func (s *SealSuite) TestTheMarkCoversEveryTokenOfTheAccount() {
++	account := "x:twotokens"
++	cid := auth.ClientIDForAccount(account)
++	clock := ngpseal.NewClock()
++	s.rebuild(clock, nil)
++	t1, t2 := ngpseal.Mint(account, time.Now().Unix()), ngpseal.Mint(account, time.Now().Unix()+1)
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/sealed" {
++			return 500, `{"error":"unavailable"}`
++		}
++		return 0, ""
++	}
++	s.seedPlain(cid, "p", 1)
++	s.okGU(t1, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.okGU(t2, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().False(s.sealer.IsSealedAccount(cid), "a failed mark changed the set")
++
++	// The mark failed, so a row without the magic is still served to both.
++	s.seedPlain(cid, "q", 1)
++	s.Require().NotNil(entitiesByID(s.okGU(t1, sync_pb.SyncEnums_PERIODIC))["q0000"])
++	s.Require().NotNil(entitiesByID(s.okGU(t2, sync_pb.SyncEnums_PERIODIC))["q0000"])
++	s.sealer.Wait()
++
++	s.si.Answer = nil
++	clock.Advance(ngpseal.PassRetryAfter + time.Second)
++	s.okGU(t1, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++
++	s.seedPlain(cid, "r", 1)
++	for _, tok := range []string{t1, t2} {
++		code, body, _ := s.gu(tok)
++		s.Require().Equal(http.StatusInternalServerError, code)
++		s.Require().Empty(body)
++	}
++}
++
++func (s *SealSuite) TestALostMarkAnswerIsSentAgain() {
++	account := "x:lost"
++	cid := auth.ClientIDForAccount(account)
++	clock := ngpseal.NewClock()
++	s.rebuild(clock, nil)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	s.si.DropSealed = true
++	s.okGU(tok, sync_pb.SyncEnums_NEW_CLIENT)
++	s.sealer.Wait()
++	s.Require().True(s.si.IsMarked(cid), "the stand-in recorded the mark")
++	s.Require().False(s.sealer.IsSealedAccount(cid), "a lost answer changed the set")
++
++	s.si.DropSealed = false
++	clock.Advance(ngpseal.PassRetryAfter + time.Second)
++	s.okGU(tok, sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().Len(s.si.CallsTo("/vault/sealed"), 2)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++}
++
++func (s *SealSuite) TestUnwrapSealedTrueStartsNoPass() {
++	account := "x:alreadymarked"
++	cid := auth.ClientIDForAccount(account)
++	key := bytes.Repeat([]byte{5}, ngpseal.KeySize)
++	s.si.Keys[cid], s.si.Marked[cid] = key, true
++	s.seedSealed(cid, "a", 2, key)
++	s.okGU(ngpseal.Mint(account, time.Now().Unix()), sync_pb.SyncEnums_PERIODIC)
++	s.sealer.Wait()
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++	s.Require().Empty(s.si.CallsTo("/vault/sealed"))
++}
++
++func (s *SealSuite) TestForgetKeepsTheMarkAndTheWipeDropsIt() {
++	account := "x:deleteme"
++	cid := auth.ClientIDForAccount(account)
++	tok := ngpseal.Mint(account, time.Now().Unix()-10)
++	s.okGU(tok, sync_pb.SyncEnums_NEW_CLIENT)
++	s.sealer.Wait()
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++
++	code, _ := s.adminPost(ngpadmin.ForgetPath, `{"account_id":"`+account+`"}`, true)
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().True(s.sealer.IsSealedAccount(cid), "Forget took the account out of the set")
++
++	s.okGU(tok, sync_pb.SyncEnums_PERIODIC) // cached again
++	code, _ = s.adminPost(ngpadmin.DeletePath, `{"account_id":"`+account+`"}`, true)
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().False(s.sealer.IsSealedAccount(cid))
++	s.Require().Zero(s.sealer.CachedEntries(cid))
++
++	// Identity destroys the entry. The same person signs in again: same
++	// ClientID, unsealed and unmarked.
++	delete(s.si.Keys, cid)
++	delete(s.si.Marked, cid)
++	s.seedPlain(cid, "p", 1)
++	fresh := ngpseal.Mint(account, time.Now().Unix()+5)
++	s.Require().NotNil(entitiesByID(s.okGU(fresh, sync_pb.SyncEnums_PERIODIC))["p0000"])
++	s.sealer.Wait()
++	s.Require().Len(s.si.CallsTo("/vault/sealed"), 2)
++	s.Require().True(s.sealer.IsSealedAccount(cid))
++}
++
++// --- fail closed ---
++
++func (s *SealSuite) TestARowThatDoesNotOpenFailsClosed() {
++	account := "x:flipped"
++	cid := auth.ClientIDForAccount(account)
++	tok := ngpseal.Mint(account, time.Now().Unix())
++	s.okGU(tok, sync_pb.SyncEnums_NEW_CLIENT)
++	code, body, rsp := s.command(tok, commit(newBookmark("b1", "t", "https://ngp.one/t")))
++	s.Require().Equal(http.StatusOK, code, string(body))
++	id := rsp.GetCommit().GetEntryresponse()[0].GetIdString()
++	s.sealer.Wait()
++
++	sp := s.entity(cid, id).Specifics
++	sp[len(sp)-3] ^= 0x01
++	_, err := s.dynamo.UpdateItem(context.Background(), &dynamodb.UpdateItemInput{
++		TableName: aws.String(datastore.Table),
++		Key: item{
++			"ClientID": &types.AttributeValueMemberS{Value: cid},
++			"ID":       &types.AttributeValueMemberS{Value: id},
++		},
++		UpdateExpression:          aws.String("SET Specifics = :s"),
++		ExpressionAttributeValues: item{":s": &types.AttributeValueMemberB{Value: sp}},
++	})
++	s.Require().NoError(err)
++	before := s.snapshot()
++
++	code, body, _ = s.gu(tok)
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++	upd := newBookmark(id, "", "https://ngp.one/u")
++	upd.Version, upd.Name, upd.NonUniqueName = aws.Int64(1), nil, nil
++	code, body, _ = s.command(tok, commit(upd))
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++	s.Require().Equal(before, s.snapshot())
++}
++
++func (s *SealSuite) TestIdentityAnswersBecomeDeviceAnswers() {
++	cases := []struct {
++		name   string
++		status int
++		body   string
++		want   int
++	}{
++		{"500", 500, `{"error":"unavailable"}`, 503},
++		{"503", 503, `{"error":"unavailable"}`, 503},
++		{"401 token", 401, `{"error":"token"}`, 401},
++		{"403 account", 403, `{"error":"account"}`, 401},
++		{"403 device", 403, `{"error":"device"}`, 401},
++		{"403 legacy", 403, `{"error":"legacy"}`, 401},
++		{"401 internal", 401, `{"error":"internal"}`, 503},
++		{"31-byte key", 200, `{"client_id":"CID","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==","expires_in":900}`, 503},
++		{"another client_id", 200, `{"client_id":"` + strings.Repeat("0", 64) + `","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","expires_in":900}`, 503},
++		{"expires_in 0", 200, `{"client_id":"CID","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","expires_in":0}`, 503},
++	}
++	for i, c := range cases {
++		account := fmt.Sprintf("x:answer%d", i)
++		cid := auth.ClientIDForAccount(account)
++		body := strings.ReplaceAll(c.body, "CID", cid)
++		s.si.Answer = func(ngpseal.Call) (int, string) { return c.status, body }
++		before := s.snapshot()
++		code, _, _ := s.command(ngpseal.Mint(account, time.Now().Unix()), getUpdates(sync_pb.SyncEnums_NEW_CLIENT, nil))
++		s.Require().Equal(c.want, code, c.name)
++		s.Require().Equal(before, s.snapshot(), c.name)
++		s.Require().Zero(s.sealer.CachedEntries(cid), c.name)
++	}
++	s.si.Answer = nil
++
++	s.si.Close() // identity unreachable
++	before := s.snapshot()
++	code, _, _ := s.command(ngpseal.Mint("x:unreachable", time.Now().Unix()), getUpdates(sync_pb.SyncEnums_NEW_CLIENT, nil))
++	s.Require().Equal(http.StatusServiceUnavailable, code)
++	s.Require().Equal(before, s.snapshot())
++}
++
++// A partition with sealed rows whose vault entry is gone: identity answers
++// 503, and go-sync writes nothing and marks nothing.
++func (s *SealSuite) TestSealedWithoutAKeyWritesAndMarksNothing() {
++	account := "x:nokey"
++	cid := auth.ClientIDForAccount(account)
++	s.seedSealed(cid, "a", 2, bytes.Repeat([]byte{6}, ngpseal.KeySize))
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/unwrap" {
++			return 503, `{"error":"unavailable"}`
++		}
++		return 0, ""
++	}
++	before := s.snapshot()
++	code, _, _ := s.command(ngpseal.Mint(account, time.Now().Unix()), getUpdates(sync_pb.SyncEnums_NEW_CLIENT, nil))
++	s.Require().Equal(http.StatusServiceUnavailable, code)
++	s.sealer.Wait()
++	s.Require().Equal(before, s.snapshot())
++	s.Require().Empty(s.si.CallsTo("/vault/sealed"))
++}
++
++func (s *SealSuite) TestBraveTokensAreRefused() {
++	brave, _, _, err := authtest.GenerateToken(time.Now().UnixMilli())
++	s.Require().NoError(err)
++	before := s.snapshot()
++	code, _, _ := s.command(brave, getUpdates(sync_pb.SyncEnums_NEW_CLIENT, nil))
++	s.Require().Equal(http.StatusUnauthorized, code)
++	s.Require().Empty(s.si.Calls())
++	s.Require().Equal(before, s.snapshot())
++}
++
++// --- forget ---
++
++func (s *SealSuite) TestARemovedDeviceIsRefusedAtOnce() {
++	account := "x:devices"
++	cid := auth.ClientIDForAccount(account)
++	removed, kept := ngpseal.Mint(account, time.Now().Unix()), ngpseal.Mint(account, time.Now().Unix()+1)
++	s.okGU(removed, sync_pb.SyncEnums_NEW_CLIENT)
++	s.okGU(kept, sync_pb.SyncEnums_PERIODIC)
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/unwrap" && c.Body["token"] == removed {
++			return 403, `{"error":"device"}`
++		}
++		return 0, ""
++	}
++	s.okGU(removed, sync_pb.SyncEnums_PERIODIC) // still cached
++
++	code, body := s.adminPost(ngpadmin.ForgetPath, `{"account_id":"`+account+`"}`, true)
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().JSONEq(`{"forgotten":2}`, body)
++	code, _, _ = s.gu(removed)
++	s.Require().Equal(http.StatusUnauthorized, code, "a removed device synced after the forget")
++	s.okGU(kept, sync_pb.SyncEnums_PERIODIC)
++	s.Require().Equal(1, s.sealer.CachedEntries(cid))
++}
++
++// --- seal-idle ---
++
++func (s *SealSuite) adminPost(path, body string, withSecret bool) (int, string) {
++	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++	if withSecret {
++		req.Header.Set("Authorization", "Bearer "+ngpseal.TestAdminSecret)
++	}
++	rec := httptest.NewRecorder()
++	s.admin.ServeHTTP(rec, req)
++	return rec.Code, rec.Body.String()
++}
++
++func (s *SealSuite) sealIdle() (int, ngpseal.IdleCounts) {
++	code, body := s.adminPost(ngpadmin.SealIdlePath, `{}`, true)
++	var c ngpseal.IdleCounts
++	if code == http.StatusOK || code == http.StatusBadGateway || code == http.StatusInternalServerError {
++		s.Require().NoError(json.Unmarshal([]byte(body), &c), body)
++	}
++	return code, c
++}
++
++func (s *SealSuite) assertOnlyOperatorCalls() {
++	for _, c := range s.si.Calls() {
++		s.Require().NotEqual("/vault/unwrap", c.Path, "seal-idle called unwrap")
++		s.Require().Equal("Bearer "+ngpseal.TestAdminSecret, c.Auth, "seal-idle sent another header on %s", c.Path)
++	}
++}
++
++func (s *SealSuite) TestSealIdleBranches() {
++	acct := func(name string) string { return auth.ClientIDForAccount("x:" + name) }
++	keyOf := func(b byte) []byte { return bytes.Repeat([]byte{b}, ngpseal.KeySize) }
++	idle, skipped, marked, nokey := acct("idle"), acct("skipped"), acct("marked"), acct("nokey")
++	partly, orphanCreate, orphanMark, failing, unmarked := acct("partly"), acct("orphan1"), acct("orphan2"), acct("failing"), acct("unmarked")
++
++	s.seedPlain(idle, "b", 3)
++	s.si.Keys[skipped] = keyOf(1)
++	s.seedPlain(skipped, "b", 2)
++	s.si.Keys[marked] = keyOf(2)
++	s.seedSealed(marked, "a", 2, keyOf(2))
++	s.seedSealed(nokey, "a", 2, keyOf(3))
++	s.si.Keys[partly] = keyOf(4)
++	s.seedSealed(partly, "a", 1, keyOf(4))
++	s.seedPlain(partly, "b", 1)
++	s.si.NoUser[orphanCreate] = true
++	s.seedPlain(orphanCreate, "b", 1)
++	s.si.NoUser[orphanMark] = true
++	s.seedSealed(orphanMark, "a", 1, keyOf(5))
++	s.seedPlain(failing, "b", 1)
++	s.si.Keys[unmarked] = keyOf(6)
++	s.seedSealed(unmarked, "a", 1, keyOf(6))
++	s.seedPlain("not-a-client-id", "b", 1)
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		switch {
++		case c.Path == "/vault/create" && c.Body["client_id"] == failing:
++			return 503, `{"error":"unavailable"}`
++		case c.Path == "/vault/sealed" && c.Body["client_id"] == unmarked:
++			return 500, `{"error":"unavailable"}`
++		}
++		return 0, ""
++	}
++	untouched := map[string][]item{}
++	for _, cid := range []string{skipped, nokey, partly, orphanCreate, orphanMark, failing, "not-a-client-id"} {
++		untouched[cid] = s.partition(cid)
++	}
++
++	code, c := s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().Equal(ngpseal.IdleCounts{
++		SealedAndMarked: 1, MarkedOnly: 1, Skipped: 1, PartlySealed: 1, Unmarked: 1,
++		SealedWithoutKey: 1, Errors: 1, Orphans: 3, Done: true,
++	}, c)
++	for cid, items := range untouched {
++		s.Require().Equal(items, s.partition(cid), "partition %s changed", cid)
++	}
++	n, err := s.dynamo.NGPCountUnsealed(context.Background(), idle)
++	s.Require().NoError(err)
++	s.Require().Zero(n)
++	for i := range 3 {
++		_, ok := opens(s.si.KeyOf(idle), s.entity(idle, fmt.Sprintf("b%04d", i)))
++		s.Require().True(ok)
++	}
++	s.Require().True(s.sealer.IsSealedAccount(idle))
++	s.Require().True(s.sealer.IsSealedAccount(marked))
++	s.Require().Zero(s.sealer.CachedEntries(idle), "seal-idle left a key in the cache")
++	s.assertOnlyOperatorCalls()
++	for _, call := range s.si.Calls() {
++		s.Require().NotEqual(partly, call.Body["client_id"], "a call for the partly sealed partition")
++		s.Require().NotEqual("not-a-client-id", call.Body["client_id"])
++	}
++	for _, call := range s.si.CallsTo("/vault/create") {
++		s.Require().NotContains([]string{marked, nokey, orphanMark, unmarked}, call.Body["client_id"])
++	}
++
++	// The idle account is marked: a row without the magic written now fails
++	// its next sync.
++	s.seedPlain(idle, "late", 1)
++	code, body, _ := s.gu(ngpseal.Mint("x:idle", time.Now().Unix()))
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++
++	// The failed mark is made by the next run, with no key.
++	s.si.Answer = nil
++	creates := len(s.si.CallsTo("/vault/create"))
++	code, c = s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	// marked and unmarked are marked now; idle holds the late row and is partly sealed.
++	s.Require().Equal(2, c.MarkedOnly)
++	s.Require().Equal(2, c.PartlySealed)
++	s.Require().Equal(1, c.SealedAndMarked, "the failing account is sealed now that create answers")
++	s.Require().Zero(c.Errors)
++	s.Require().True(s.sealer.IsSealedAccount(unmarked))
++	// skipped (409 again), the orphan (404 again) and failing (201 now) are asked again.
++	s.Require().Equal(creates+3, len(s.si.CallsTo("/vault/create")))
++}
++
++func (s *SealSuite) TestSealIdleRetriesARejectedUpdateBeforeItMarks() {
++	cid := auth.ClientIDForAccount("x:rejected")
++	s.seedPlain(cid, "b", 3)
++	f := &faultStore{Dynamo: s.dynamo, failOnly: 1}
++	s.rebuild(nil, f)
++	code, c := s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().Equal(1, c.SealedAndMarked)
++	n, err := s.dynamo.NGPCountUnsealed(context.Background(), cid)
++	s.Require().NoError(err)
++	s.Require().Zero(n)
++	s.Require().Len(s.si.CallsTo("/vault/sealed"), 1)
++	s.assertOnlyOperatorCalls()
++}
++
++func (s *SealSuite) TestSealIdleGivesUpOnAnAccountAfter15Minutes() {
++	buf := s.captureLog()
++	cid := auth.ClientIDForAccount("x:stuck")
++	s.seedPlain(cid, "b", 2)
++	clock := ngpseal.NewClock()
++	f := &faultStore{Dynamo: s.dynamo, failFrom: 1}
++	s.rebuild(clock, f)
++	code, c := s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().Equal(ngpseal.IdleCounts{Unsealed: 1, Done: true}, c)
++	s.Require().Empty(s.si.CallsTo("/vault/sealed"))
++	s.Require().False(s.sealer.IsSealedAccount(cid))
++	logged := string(buf.Bytes())
++	s.Require().Contains(logged, cid)
++	s.Require().Contains(logged, `"rowsLeft":2`)
++}
++
++func (s *SealSuite) TestSealIdleStopsBetweenAccountsAfter10Minutes() {
++	first, second := auth.ClientIDForAccount("x:first"), auth.ClientIDForAccount("x:second")
++	s.seedPlain(first, "b", 1)
++	s.seedPlain(second, "b", 1)
++	clock := ngpseal.NewClock()
++	s.rebuild(clock, nil)
++	advanced := false
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/create" && !advanced {
++			advanced = true
++			clock.Advance(ngpseal.IdleRunBudget + time.Second)
++		}
++		return 0, ""
++	}
++	code, c := s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().False(c.Done)
++	s.Require().Equal(1, c.SealedAndMarked, "the account in progress was not finished")
++
++	code, c = s.sealIdle()
++	s.Require().Equal(http.StatusOK, code)
++	s.Require().True(c.Done)
++	s.Require().Equal(1, c.SealedAndMarked)
++	s.Require().Equal(1, c.MarkedOnly)
++}
++
++func (s *SealSuite) TestSealIdleRefusals() {
++	cid := auth.ClientIDForAccount("x:refusals")
++	s.seedPlain(cid, "b", 1)
++
++	code, _ := s.adminPost(ngpadmin.SealIdlePath, `{}`, false)
++	s.Require().Equal(http.StatusUnauthorized, code)
++	code, _ = s.adminPost(ngpadmin.SealIdlePath, `{"x":1}`, true)
++	s.Require().Equal(http.StatusBadRequest, code)
++	s.Require().Empty(s.si.Calls())
++
++	// One run at a time.
++	arrived, release := make(chan struct{}), make(chan struct{})
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/create" {
++			close(arrived)
++			<-release
++		}
++		return 0, ""
++	}
++	done := make(chan int)
++	go func() { code, _ := s.sealIdle(); done <- code }()
++	<-arrived
++	code, _ = s.adminPost(ngpadmin.SealIdlePath, ``, true)
++	s.Require().Equal(http.StatusConflict, code)
++	close(release)
++	s.Require().Equal(http.StatusOK, <-done)
++	s.si.Answer = nil
++
++	// Identity gone: 502, not done.
++	other := auth.ClientIDForAccount("x:refusals2")
++	s.seedPlain(other, "b", 1)
++	s.si.Close()
++	code, c := s.sealIdle()
++	s.Require().Equal(http.StatusBadGateway, code)
++	s.Require().False(c.Done)
++
++	// Sealing off: 503.
++	ngpseal.Use(nil)
++	code, _ = s.adminPost(ngpadmin.SealIdlePath, `{}`, true)
++	s.Require().Equal(http.StatusServiceUnavailable, code)
++	ngpseal.Use(s.sealer)
++}
++
++func (s *SealSuite) TestSealIdleOutlivesTheWriteTimeout() {
++	cid := auth.ClientIDForAccount("x:slow")
++	s.seedPlain(cid, "b", 1)
++	s.si.Answer = func(c ngpseal.Call) (int, string) {
++		if c.Path == "/vault/create" {
++			time.Sleep(2 * time.Second)
++		}
++		return 0, ""
++	}
++	srv := httptest.NewUnstartedServer(s.admin)
++	srv.Config.WriteTimeout = time.Second
++	srv.Start()
++	defer srv.Close()
++	req, err := http.NewRequest(http.MethodPost, srv.URL+ngpadmin.SealIdlePath, strings.NewReader(`{}`))
++	s.Require().NoError(err)
++	req.Header.Set("Authorization", "Bearer "+ngpseal.TestAdminSecret)
++	rsp, err := srv.Client().Do(req)
++	s.Require().NoError(err)
++	defer rsp.Body.Close()
++	body, err := io.ReadAll(rsp.Body)
++	s.Require().NoError(err)
++	s.Require().Equal(http.StatusOK, rsp.StatusCode)
++	var c ngpseal.IdleCounts
++	s.Require().NoError(json.Unmarshal(body, &c))
++	s.Require().Equal(1, c.SealedAndMarked)
++}
++
++// --- sealing off ---
++
++func (s *SealSuite) TestSealingOffNeverServesASealedRow() {
++	ngpseal.Use(nil)
++	s.T().Setenv("NGP_SEAL", "off")
++	s.sync = controller.SyncRouter(s.cache, s.dynamo)
++	cid := auth.ClientIDForAccount("x:off")
++	tok := ngpseal.Mint("x:off", time.Now().Unix())
++	s.seedPlain(cid, "b", 1)
++	s.Require().NotNil(entitiesByID(s.okGU(tok, sync_pb.SyncEnums_PERIODIC))["b0000"])
++	s.seedSealed(cid, "a", 1, bytes.Repeat([]byte{9}, ngpseal.KeySize))
++	code, body, _ := s.gu(tok)
++	s.Require().Equal(http.StatusInternalServerError, code)
++	s.Require().Empty(body)
++	s.Require().Empty(s.si.Calls())
++	ngpseal.Use(s.sealer)
++}
+diff --git a/ngpseal/seal.go b/ngpseal/seal.go
+new file mode 100644
+index 0000000..0c81942
+--- /dev/null
++++ b/ngpseal/seal.go
+@@ -0,0 +1,193 @@
++// Package ngpseal is the sync data lock in go-sync (gosync/0003-ngp-seal.patch,
++// ADR 0010, ADR 0012, docs/design/sync-data-lock.md in ngp-sync). go-sync seals
++// every synced item's Specifics, Name and NonUniqueName with the account's data
++// key before it writes the row, and opens them when it reads the row back. The
++// key comes from identity's vault and is held in memory only.
++//
++// The server holds the keys and can read synced data while a signed-in device
++// syncs. The lock is about a copy of the table or of Redis on its own.
++package ngpseal
++
++import (
++	"bytes"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/rand"
++	"encoding/binary"
++	"errors"
++
++	"github.com/brave/go-sync/datastore"
++)
++
++const (
++	// KeySize is the length of an account's data key: AES-256.
++	KeySize = 32
++	// NonceSize is the length of the GCM nonce after the magic.
++	NonceSize = 12
++	tagSize   = 16
++
++	flagName          = 1 << 0
++	flagNonUniqueName = 1 << 1
++	flagsKnown        = flagName | flagNonUniqueName
++)
++
++// Magic starts every sealed Specifics: 0x00 'N' 'G' 'S' 0x01.
++var Magic = datastore.NGPSealMagic
++
++// minSealed is the shortest sealed value: magic, nonce, tag, and the one
++// flags byte every envelope has.
++var minSealed = len(Magic) + NonceSize + tagSize + 1
++
++// ErrOpen is every failure to open a sealed value. It says nothing about why.
++var ErrOpen = errors.New("sealed value does not open")
++
++// IsSealed reports whether specifics begins with the magic.
++func IsSealed(specifics []byte) bool { return bytes.HasPrefix(specifics, Magic) }
++
++func aad(clientID, id string) []byte {
++	return []byte("ngp-seal|v1|" + clientID + "|" + id)
++}
++
++func gcm(key []byte) (cipher.AEAD, error) {
++	if len(key) != KeySize {
++		return nil, errors.New("data key is not 32 bytes")
++	}
++	block, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCM(block)
++}
++
++func envelope(e *datastore.SyncEntity) []byte {
++	var flags byte
++	size := 1 + len(e.Specifics)
++	if e.Name != nil {
++		flags |= flagName
++		size += binary.MaxVarintLen64 + len(*e.Name)
++	}
++	if e.NonUniqueName != nil {
++		flags |= flagNonUniqueName
++		size += binary.MaxVarintLen64 + len(*e.NonUniqueName)
++	}
++	out := make([]byte, 0, size)
++	out = append(out, flags)
++	if e.Name != nil {
++		out = binary.AppendUvarint(out, uint64(len(*e.Name)))
++		out = append(out, *e.Name...)
++	}
++	if e.NonUniqueName != nil {
++		out = binary.AppendUvarint(out, uint64(len(*e.NonUniqueName)))
++		out = append(out, *e.NonUniqueName...)
++	}
++	return append(out, e.Specifics...)
++}
++
++// Seal returns a sealed copy of e: its Specifics is the sealed value, and it
++// has no Name and no NonUniqueName. e itself is not changed. Every call takes
++// a fresh nonce from crypto/rand; nothing chooses or reuses one.
++func Seal(key []byte, e *datastore.SyncEntity) (*datastore.SyncEntity, error) {
++	nonce := make([]byte, NonceSize)
++	if _, err := rand.Read(nonce); err != nil {
++		return nil, err
++	}
++	return sealWithNonce(key, nonce, e)
++}
++
++// sealWithNonce is Seal with the nonce given. Only Seal and the test vector
++// call it.
++func sealWithNonce(key, nonce []byte, e *datastore.SyncEntity) (*datastore.SyncEntity, error) {
++	if e == nil {
++		return nil, errors.New("nothing to seal")
++	}
++	aead, err := gcm(key)
++	if err != nil {
++		return nil, err
++	}
++	if len(nonce) != NonceSize {
++		return nil, errors.New("nonce is not 12 bytes")
++	}
++	plain := envelope(e)
++	out := make([]byte, 0, len(Magic)+NonceSize+len(plain)+tagSize)
++	out = append(out, Magic...)
++	out = append(out, nonce...)
++	out = aead.Seal(out, nonce, plain, aad(e.ClientID, e.ID))
++	clear(plain)
++	c := *e
++	c.Specifics = out
++	c.Name = nil
++	c.NonUniqueName = nil
++	return &c, nil
++}
++
++// Opened is what a sealed value holds. Specifics is nil when the row had none.
++type Opened struct {
++	Name          *string
++	NonUniqueName *string
++	Specifics     []byte
++}
++
++// Open checks the tag of a sealed value for the row (clientID, id), and only
++// then reads its envelope. Any failure is ErrOpen.
++func Open(key []byte, clientID, id string, sealed []byte) (*Opened, error) {
++	if len(sealed) < minSealed || !IsSealed(sealed) {
++		return nil, ErrOpen
++	}
++	aead, err := gcm(key)
++	if err != nil {
++		return nil, ErrOpen
++	}
++	nonce := sealed[len(Magic) : len(Magic)+NonceSize]
++	plain, err := aead.Open(nil, nonce, sealed[len(Magic)+NonceSize:], aad(clientID, id))
++	if err != nil {
++		return nil, ErrOpen
++	}
++	o, ok := parseEnvelope(plain)
++	if !ok {
++		return nil, ErrOpen
++	}
++	return o, nil
++}
++
++func parseEnvelope(p []byte) (*Opened, bool) {
++	if len(p) < 1 || p[0]&^flagsKnown != 0 {
++		return nil, false
++	}
++	flags, rest := p[0], p[1:]
++	name := func() (*string, bool) {
++		n, w := binary.Uvarint(rest)
++		if w <= 0 || n > uint64(len(rest)-w) {
++			return nil, false
++		}
++		s := string(rest[w : w+int(n)])
++		rest = rest[w+int(n):]
++		return &s, true
++	}
++	o := &Opened{}
++	var ok bool
++	if flags&flagName != 0 {
++		if o.Name, ok = name(); !ok {
++			return nil, false
++		}
++	}
++	if flags&flagNonUniqueName != 0 {
++		if o.NonUniqueName, ok = name(); !ok {
++			return nil, false
++		}
++	}
++	if len(rest) > 0 {
++		o.Specifics = rest
++	}
++	return o, true
++}
++
++// openEntity opens a sealed row in place: its Specifics, Name and
++// NonUniqueName become what was sealed.
++func openEntity(key []byte, e *datastore.SyncEntity) error {
++	o, err := Open(key, e.ClientID, e.ID, e.Specifics)
++	if err != nil {
++		return err
++	}
++	e.Specifics, e.Name, e.NonUniqueName = o.Specifics, o.Name, o.NonUniqueName
++	return nil
++}
+diff --git a/ngpseal/seal_test.go b/ngpseal/seal_test.go
+new file mode 100644
+index 0000000..069e66c
+--- /dev/null
++++ b/ngpseal/seal_test.go
+@@ -0,0 +1,197 @@
++package ngpseal
++
++// The sealed format (ADR 0010, docs/design/sync-data-lock.md "The sealed
++// format"). The test vector's constants are copied into identity's tests by
++// the web viewer (#31): change one and both implementations must change.
++
++import (
++	"bytes"
++	"encoding/hex"
++	"errors"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/brave/go-sync/datastore"
++)
++
++const (
++	VectorKeyHex   = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
++	VectorNonceHex = "a0a1a2a3a4a5a6a7a8a9aaab"
++	VectorClientID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
++	VectorID       = "ngp-vector-item-1"
++	// The row: its Name, its NonUniqueName, and its marshalled specifics (a
++	// bookmark with url https://ngp.one/vector and title "NGP vector").
++	VectorName          = "NGP vector"
++	VectorNonUniqueName = "NGP vector title"
++	VectorSpecificsHex  = "c28810240a1668747470733a2f2f6e67702e6f6e652f766563746f721a0a4e475020766563746f72"
++	VectorSealedHex     = "004e475301a0a1a2a3a4a5a6a7a8a9aaabe512326a15eb74da0111e8a11734878e50da3c73e6d8304ce86752ea1a69fd11f67c5197db56234e65b32ba66e0aad96297e693e07b36e1133440110e320a5c6d1dff1004259194e758c5c0c4b37f209128a2b51f2"
++)
++
++func mustHex(t *testing.T, s string) []byte {
++	t.Helper()
++	b, err := hex.DecodeString(s)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return b
++}
++
++func vectorRow(t *testing.T) *datastore.SyncEntity {
++	name, nun := VectorName, VectorNonUniqueName
++	return &datastore.SyncEntity{
++		ClientID: VectorClientID, ID: VectorID, Name: &name, NonUniqueName: &nun,
++		Specifics: mustHex(t, VectorSpecificsHex),
++	}
++}
++
++func TestNGPUnitVector(t *testing.T) {
++	key, nonce := mustHex(t, VectorKeyHex), mustHex(t, VectorNonceHex)
++	s, err := sealWithNonce(key, nonce, vectorRow(t))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := hex.EncodeToString(s.Specifics); got != VectorSealedHex {
++		t.Fatalf("sealed vector:\n got %s\nwant %s", got, VectorSealedHex)
++	}
++	if s.Name != nil || s.NonUniqueName != nil {
++		t.Fatal("sealed copy keeps a name")
++	}
++	o, err := Open(key, VectorClientID, VectorID, mustHex(t, VectorSealedHex))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if *o.Name != VectorName || *o.NonUniqueName != VectorNonUniqueName ||
++		!bytes.Equal(o.Specifics, mustHex(t, VectorSpecificsHex)) {
++		t.Fatalf("vector opens to %+v", o)
++	}
++}
++
++func testKey() []byte { return bytes.Repeat([]byte{7}, KeySize) }
++
++func roundTrip(t *testing.T, e *datastore.SyncEntity) {
++	t.Helper()
++	s, err := Seal(testKey(), e)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !IsSealed(s.Specifics) || s.Name != nil || s.NonUniqueName != nil {
++		t.Fatal("not sealed")
++	}
++	o, err := Open(testKey(), e.ClientID, e.ID, s.Specifics)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !reflect.DeepEqual(o.Name, e.Name) || !reflect.DeepEqual(o.NonUniqueName, e.NonUniqueName) {
++		t.Fatalf("names %v %v, want %v %v", o.Name, o.NonUniqueName, e.Name, e.NonUniqueName)
++	}
++	if len(e.Specifics) == 0 {
++		if o.Specifics != nil {
++			t.Fatal("missing specifics opened as present")
++		}
++	} else if !bytes.Equal(o.Specifics, e.Specifics) {
++		t.Fatal("specifics differ")
++	}
++}
++
++func TestNGPUnitRoundTrips(t *testing.T) {
++	str := func(s string) *string { return &s }
++	base := func() *datastore.SyncEntity {
++		return &datastore.SyncEntity{ClientID: VectorClientID, ID: "id-1", Specifics: []byte{0x0a, 0x02, 'h', 'i'}}
++	}
++	both := base()
++	both.Name, both.NonUniqueName = str("a title"), str("another")
++	roundTrip(t, both)
++	one := base()
++	one.NonUniqueName = str("only the second")
++	roundTrip(t, one)
++	roundTrip(t, base())
++	empty := base()
++	empty.Name = str("")
++	roundTrip(t, empty)
++	missing := base()
++	missing.Specifics = nil
++	missing.Name = str("x")
++	roundTrip(t, missing)
++	big := base()
++	big.Specifics = bytes.Repeat([]byte{0x42}, 300*1024)
++	big.Name = str(strings.Repeat("n", 300))
++	roundTrip(t, big)
++}
++
++func TestNGPUnitOpenFails(t *testing.T) {
++	key := testKey()
++	e := vectorRow(t)
++	s, err := Seal(key, e)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sealed := s.Specifics
++	fails := func(name string, k []byte, clientID, id string, b []byte) {
++		t.Helper()
++		if _, err := Open(k, clientID, id, b); !errors.Is(err, ErrOpen) {
++			t.Errorf("%s: opened", name)
++		}
++	}
++	fails("changed ClientID", key, strings.Replace(VectorClientID, "0", "1", 1), VectorID, sealed)
++	fails("changed ID", key, VectorClientID, VectorID+"x", sealed)
++	fails("wrong key", bytes.Repeat([]byte{8}, KeySize), VectorClientID, VectorID, sealed)
++	fails("short key", key[:16], VectorClientID, VectorID, sealed)
++	for i := range NonceSize {
++		b := bytes.Clone(sealed)
++		b[len(Magic)+i] ^= 0x01
++		fails("nonce byte flipped", key, VectorClientID, VectorID, b)
++	}
++	for i := 1; i <= 20; i++ {
++		b := bytes.Clone(sealed)
++		b[len(b)-i] ^= 0x80
++		fails("tail byte flipped", key, VectorClientID, VectorID, b)
++	}
++	fails("33 bytes", key, VectorClientID, VectorID, sealed[:33])
++	fails("no magic", key, VectorClientID, VectorID, append([]byte{0x01}, sealed[1:]...))
++
++	// A valid tag over an envelope with an unknown flag, or with a length
++	// running past the end, still does not open.
++	bad := func(env []byte) []byte {
++		aead, _ := gcm(key)
++		nonce := bytes.Repeat([]byte{1}, NonceSize)
++		out := append(append([]byte{}, Magic...), nonce...)
++		return aead.Seal(out, nonce, env, aad(VectorClientID, VectorID))
++	}
++	fails("flags 0x04", key, VectorClientID, VectorID, bad([]byte{0x04, 'x'}))
++	fails("length past the end", key, VectorClientID, VectorID, bad([]byte{0x01, 0x09, 'a', 'b'}))
++	if _, err := Open(key, VectorClientID, VectorID, bad([]byte{0x01, 0x02, 'a', 'b'})); err != nil {
++		t.Fatal("a well-formed hand-made envelope does not open")
++	}
++}
++
++func TestNGPUnitSealTakesAFreshNonceAndLeavesItsInput(t *testing.T) {
++	e := vectorRow(t)
++	before := *e
++	before.Specifics = bytes.Clone(e.Specifics)
++	a, err := Seal(testKey(), e)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b, err := Seal(testKey(), e)
++	if err != nil {
++		t.Fatal(err)
++	}
++	na := a.Specifics[len(Magic) : len(Magic)+NonceSize]
++	nb := b.Specifics[len(Magic) : len(Magic)+NonceSize]
++	if bytes.Equal(na, nb) {
++		t.Fatal("two seals of one row share a nonce")
++	}
++	if !reflect.DeepEqual(*e, before) {
++		t.Fatal("Seal changed its input")
++	}
++	if _, err := Seal(testKey()[:31], e); err == nil {
++		t.Fatal("sealed with a 31-byte key")
++	}
++}
++
++func TestNGPUnitMagic(t *testing.T) {
++	if !bytes.Equal(Magic, []byte{0x00, 0x4e, 0x47, 0x53, 0x01}) {
++		t.Fatalf("magic %x", Magic)
++	}
++}
+diff --git a/ngpseal/standin_test.go b/ngpseal/standin_test.go
+new file mode 100644
+index 0000000..0cd5f3b
+--- /dev/null
++++ b/ngpseal/standin_test.go
+@@ -0,0 +1,261 @@
++package ngpseal
++
++// Test helpers shared by the unit tests and the DynamoDB suite
++// (ngpseal_integration_test.go): a stand-in for identity's vault routes, a
++// stepped clock, and a token minter.
++
++import (
++	"context"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/brave/go-sync/auth"
++)
++
++const (
++	TestJWTSecret      = "ngp-seal-test-jwt-secret-0123456789"
++	TestAdminSecret    = "ngp-seal-test-admin-secret-0123456789"
++	TestInternalSecret = "ngp-seal-test-internal-secret-0123456789"
++)
++
++// Mint returns an NGP access token for sub, signed with TestJWTSecret.
++func Mint(sub string, iat int64) string {
++	enc := base64.RawURLEncoding
++	h := enc.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
++	p := enc.EncodeToString(fmt.Appendf(nil, `{"iss":"t","sub":%q,"aud":"ngp-sync","iat":%d,"exp":%d,"dev":"d-%d"}`,
++		sub, iat, time.Now().Add(time.Hour).Unix(), iat))
++	mac := hmac.New(sha256.New, []byte(TestJWTSecret))
++	mac.Write([]byte(h + "." + p))
++	return h + "." + p + "." + enc.EncodeToString(mac.Sum(nil))
++}
++
++func subOf(token string) string {
++	parts := strings.Split(token, ".")
++	if len(parts) != 3 {
++		return ""
++	}
++	b, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil {
++		return ""
++	}
++	var c struct {
++		Sub string `json:"sub"`
++	}
++	_ = json.Unmarshal(b, &c)
++	return c.Sub
++}
++
++// Clock is a stepped clock. Its Sleep advances it instead of waiting.
++type Clock struct {
++	mu sync.Mutex
++	t  time.Time
++}
++
++func NewClock() *Clock { return &Clock{t: time.Unix(1_900_000_000, 0)} }
++
++func (c *Clock) Now() time.Time {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.t
++}
++
++func (c *Clock) Advance(d time.Duration) {
++	c.mu.Lock()
++	c.t = c.t.Add(d)
++	c.mu.Unlock()
++}
++
++func (c *Clock) Sleep(ctx context.Context, d time.Duration) bool {
++	if ctx.Err() != nil {
++		return false
++	}
++	c.Advance(d)
++	return true
++}
++
++// Call is one call the stand-in received.
++type Call struct {
++	Path string
++	Auth string
++	Body map[string]string
++}
++
++// StandIn is identity's vault, as far as go-sync can tell: /vault/unwrap,
++// /vault/create and /vault/sealed with the contract's answers. Answer, when
++// set, can replace any answer: a status of 0 keeps the default.
++type StandIn struct {
++	*httptest.Server
++
++	mu       sync.Mutex
++	calls    []Call
++	Keys     map[string][]byte
++	Marked   map[string]bool
++	NoUser   map[string]bool
++	Answer   func(c Call) (int, string)
++	OnUnwrap func(c Call) // runs before the default unwrap answer, outside the lock
++	Expires  int64
++	// DropSealed records a mark and then closes the connection unanswered.
++	DropSealed bool
++}
++
++// NewStandIn starts a stand-in identity.
++func NewStandIn() *StandIn {
++	s := &StandIn{Keys: map[string][]byte{}, Marked: map[string]bool{}, NoUser: map[string]bool{}, Expires: 900}
++	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
++	return s
++}
++
++// Calls returns the calls so far.
++func (s *StandIn) Calls() []Call {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return append([]Call(nil), s.calls...)
++}
++
++// CallsTo returns the calls so far to path.
++func (s *StandIn) CallsTo(path string) []Call {
++	var out []Call
++	for _, c := range s.Calls() {
++		if c.Path == path {
++			out = append(out, c)
++		}
++	}
++	return out
++}
++
++// KeyOf returns the stand-in's key for clientID, if it made one.
++func (s *StandIn) KeyOf(clientID string) []byte {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.Keys[clientID]
++}
++
++// IsMarked reports whether the stand-in recorded clientID as sealed.
++func (s *StandIn) IsMarked(clientID string) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.Marked[clientID]
++}
++
++func reply(w http.ResponseWriter, status int, body string) {
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	_, _ = io.WriteString(w, body)
++}
++
++func (s *StandIn) serve(w http.ResponseWriter, r *http.Request) {
++	raw, _ := io.ReadAll(r.Body)
++	c := Call{Path: r.URL.Path, Auth: r.Header.Get("Authorization"), Body: map[string]string{}}
++	_ = json.Unmarshal(raw, &c.Body)
++	s.mu.Lock()
++	s.calls = append(s.calls, c)
++	answer := s.Answer
++	onUnwrap := s.OnUnwrap
++	s.mu.Unlock()
++	if answer != nil {
++		if status, body := answer(c); status != 0 {
++			reply(w, status, body)
++			return
++		}
++	}
++	if c.Path == "/vault/unwrap" && onUnwrap != nil {
++		onUnwrap(c)
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	internal := c.Auth == "Bearer "+TestInternalSecret
++	admin := c.Auth == "Bearer "+TestAdminSecret
++	switch c.Path {
++	case "/vault/unwrap":
++		if !internal {
++			reply(w, 401, `{"error":"internal"}`)
++			return
++		}
++		sub := subOf(c.Body["token"])
++		if sub == "" {
++			reply(w, 401, `{"error":"token"}`)
++			return
++		}
++		cid := auth.ClientIDForAccount(sub)
++		if s.NoUser[cid] {
++			reply(w, 403, `{"error":"account"}`)
++			return
++		}
++		if s.Keys[cid] == nil {
++			k := make([]byte, KeySize)
++			_, _ = rand.Read(k)
++			s.Keys[cid] = k
++		}
++		out, _ := json.Marshal(map[string]any{
++			"client_id": cid, "key": base64.StdEncoding.EncodeToString(s.Keys[cid]),
++			"expires_in": s.Expires, "sealed": s.Marked[cid],
++		})
++		reply(w, 200, string(out))
++	case "/vault/create":
++		if !admin {
++			reply(w, 401, `{"error":"internal"}`)
++			return
++		}
++		cid := c.Body["client_id"]
++		switch {
++		case s.NoUser[cid]:
++			reply(w, 404, `{"error":"account"}`)
++		case s.Keys[cid] != nil:
++			w.WriteHeader(409)
++		default:
++			k := make([]byte, KeySize)
++			_, _ = rand.Read(k)
++			s.Keys[cid] = k
++			reply(w, 201, `{"key":"`+base64.StdEncoding.EncodeToString(k)+`"}`)
++		}
++	case "/vault/sealed":
++		var cid string
++		switch {
++		case internal:
++			cid = auth.ClientIDForAccount(subOf(c.Body["token"]))
++		case admin:
++			cid = c.Body["client_id"]
++			if s.NoUser[cid] {
++				reply(w, 404, `{"error":"account"}`)
++				return
++			}
++		default:
++			reply(w, 401, `{"error":"internal"}`)
++			return
++		}
++		if s.Keys[cid] == nil {
++			reply(w, 404, `{"error":"entry"}`)
++			return
++		}
++		s.Marked[cid] = true
++		if s.DropSealed {
++			// The mark is recorded; the answer is lost on the way back.
++			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
++				conn.Close()
++				return
++			}
++		}
++		w.WriteHeader(204)
++	default:
++		http.NotFound(w, r)
++	}
++}
++
++// SealerFor returns a sealing-on Sealer that talks to the stand-in, on clock.
++func SealerFor(si *StandIn, clock *Clock) *Sealer {
++	o := Options{Client: si.Client()}
++	if clock != nil {
++		o.Now, o.Sleep = clock.Now, clock.Sleep
++	}
++	return New(Config{VaultURL: si.URL, InternalSecret: TestInternalSecret}, o)
++}
+diff --git a/ngpseal/wrap.go b/ngpseal/wrap.go
+new file mode 100644
+index 0000000..69beba2
+--- /dev/null
++++ b/ngpseal/wrap.go
+@@ -0,0 +1,258 @@
++package ngpseal
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync/atomic"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/datastore"
++)
++
++// Store is what sealing needs from the table beyond the Datastore interface.
++// *datastore.Dynamo implements it.
++type Store interface {
++	NGPGetRow(ctx context.Context, clientID, id string) (*datastore.SyncEntity, bool, error)
++	NGPUnsealedPage(ctx context.Context, clientID string, start datastore.NGPPageKey) ([]datastore.SyncEntity, datastore.NGPPageKey, error)
++	NGPCountUnsealed(ctx context.Context, clientID string) (int, error)
++	NGPHasSealedRow(ctx context.Context, clientID string) (bool, error)
++	NGPSealInPlace(ctx context.Context, row *datastore.SyncEntity, sealed []byte) (bool, error)
++	NGPEntityClientIDs(ctx context.Context) ([]string, error)
++}
++
++var _ Store = (*datastore.Dynamo)(nil)
++
++// Request is one sync request's sealing record, which NGPVault puts in the
++// request's context: the ClientID, the key the request started with, its
++// token, the account's counter when it began, and the table. The wrapper
++// finds the key here and nowhere else.
++type Request struct {
++	ClientID string
++	Token    string
++	Gen      uint64
++	DB       Store
++	Sealer   *Sealer
++	key      []byte
++	flagged  atomic.Bool
++}
++
++// NewRequest returns the record for a request that holds key.
++func NewRequest(s *Sealer, clientID, token string, gen uint64, key []byte, db Store) *Request {
++	return &Request{ClientID: clientID, Token: token, Gen: gen, DB: db, Sealer: s, key: key}
++}
++
++// Flag marks the request as one whose answer must not reach the device: the
++// response guard answers 500 with no body.
++func (r *Request) Flag() { r.flagged.Store(true) }
++
++// Flagged reports whether Flag was called.
++func (r *Request) Flagged() bool { return r.flagged.Load() }
++
++// Done zeroes the request's copy of the key.
++func (r *Request) Done() { clear(r.key) }
++
++type requestKey struct{}
++
++// WithRequest returns ctx carrying r.
++func WithRequest(ctx context.Context, r *Request) context.Context {
++	return context.WithValue(ctx, requestKey{}, r)
++}
++
++// RequestFrom returns the record in ctx, or nil.
++func RequestFrom(ctx context.Context) *Request {
++	r, _ := ctx.Value(requestKey{}).(*Request)
++	return r
++}
++
++// Error texts reach devices in commit answers: they name the item ID only,
++// never a key, a token, a title or contents.
++var (
++	errNoKey      = errors.New("ngp seal: no key for this request")
++	errOtherOwner = errors.New("ngp seal: item belongs to another account")
++	errFlagged    = errors.New("ngp seal: this request is refused")
++)
++
++func failClosed(r *Request, clientID, id, why string) error {
++	if r != nil {
++		r.Flag()
++	}
++	log.Error().Str("clientID", clientID).Str("id", id).Msg("ngp seal: " + why)
++	return fmt.Errorf("ngp seal: item %s cannot be served", id)
++}
++
++type wrapped struct {
++	datastore.Datastore
++	off bool
++}
++
++// Wrap returns inner with sealing: the two inserts and UpdateSyncEntity seal,
++// GetUpdatesForType opens, and every other method passes through. With off
++// (NGP_SEAL=off, tests only) rows are written as upstream writes them, and a
++// sealed row read back still fails closed: a build with this patch never
++// serves a sealed row raw.
++func Wrap(inner datastore.Datastore, off bool) datastore.Datastore {
++	return &wrapped{Datastore: inner, off: off}
++}
++
++// writer returns the request's record when a write may go on with it.
++func (w *wrapped) writer(ctx context.Context, entities ...*datastore.SyncEntity) (*Request, error) {
++	r := RequestFrom(ctx)
++	if r == nil || len(r.key) != KeySize {
++		return nil, errNoKey
++	}
++	if r.Flagged() {
++		return nil, errFlagged
++	}
++	for _, e := range entities {
++		if e == nil || e.ClientID != r.ClientID {
++			return nil, errOtherOwner
++		}
++	}
++	return r, nil
++}
++
++func (w *wrapped) InsertSyncEntity(ctx context.Context, entity *datastore.SyncEntity) (bool, error) {
++	if w.off {
++		return w.Datastore.InsertSyncEntity(ctx, entity)
++	}
++	r, err := w.writer(ctx, entity)
++	if err != nil {
++		return false, err
++	}
++	sealed, err := Seal(r.key, entity)
++	if err != nil {
++		return false, fmt.Errorf("ngp seal: item %s: %w", entity.ID, errNoKey)
++	}
++	return w.Datastore.InsertSyncEntity(ctx, sealed)
++}
++
++func (w *wrapped) InsertSyncEntitiesWithServerTags(ctx context.Context, entities []*datastore.SyncEntity) error {
++	if w.off {
++		return w.Datastore.InsertSyncEntitiesWithServerTags(ctx, entities)
++	}
++	r, err := w.writer(ctx, entities...)
++	if err != nil {
++		return err
++	}
++	sealed := make([]*datastore.SyncEntity, len(entities))
++	for i, e := range entities {
++		if sealed[i], err = Seal(r.key, e); err != nil {
++			return fmt.Errorf("ngp seal: item %s: %w", e.ID, errNoKey)
++		}
++	}
++	return w.Datastore.InsertSyncEntitiesWithServerTags(ctx, sealed)
++}
++
++// UpdateClientItemCount passes through, except in a request already refused:
++// a request that met a row it cannot trust writes nothing more.
++func (w *wrapped) UpdateClientItemCount(
++	ctx context.Context, counts *datastore.ClientItemCounts, newNormalItemCount, newHistoryItemCount int,
++) error {
++	if r := RequestFrom(ctx); r != nil && r.Flagged() {
++		return errFlagged
++	}
++	return w.Datastore.UpdateClientItemCount(ctx, counts, newNormalItemCount, newHistoryItemCount)
++}
++
++// UpdateSyncEntity reads the current row first. Upstream's update keeps a
++// stored name when the device sends none, and a sealed row holds its names
++// inside the envelope, so the wrapper carries them over itself. A row from
++// before the lock is sealed in place first, so its readable name never
++// outlives the update.
++func (w *wrapped) UpdateSyncEntity(ctx context.Context, entity *datastore.SyncEntity, oldVersion int64) (bool, bool, error) {
++	if w.off {
++		return w.Datastore.UpdateSyncEntity(ctx, entity, oldVersion)
++	}
++	r, err := w.writer(ctx, entity)
++	if err != nil {
++		return false, false, err
++	}
++	if r.DB == nil {
++		return false, false, errNoKey
++	}
++	cur, found, err := r.DB.NGPGetRow(ctx, entity.ClientID, entity.ID)
++	if err != nil {
++		return false, false, err
++	}
++	next := *entity
++	if found {
++		var name, nonUnique *string
++		switch {
++		case IsSealed(cur.Specifics):
++			o, err := Open(r.key, cur.ClientID, cur.ID, cur.Specifics)
++			if err != nil {
++				return false, false, failClosed(r, cur.ClientID, cur.ID, "a sealed row does not open")
++			}
++			name, nonUnique = o.Name, o.NonUniqueName
++			clear(o.Specifics)
++		case r.Sealer.IsSealedAccount(cur.ClientID):
++			return false, false, failClosed(r, cur.ClientID, cur.ID, "the magic is missing in a sealed account")
++		default:
++			// From before the lock: seal it in place first.
++			s, err := Seal(r.key, cur)
++			if err != nil {
++				return false, false, err
++			}
++			ok, err := r.DB.NGPSealInPlace(ctx, cur, s.Specifics)
++			if err != nil {
++				return false, false, err
++			}
++			if !ok {
++				return true, false, nil // it changed in between: conflict, the device retries
++			}
++			name, nonUnique = cur.Name, cur.NonUniqueName
++		}
++		if next.Name == nil {
++			next.Name = name
++		}
++		if next.NonUniqueName == nil {
++			next.NonUniqueName = nonUnique
++		}
++	}
++	sealed, err := Seal(r.key, &next)
++	if err != nil {
++		return false, false, err
++	}
++	return w.Datastore.UpdateSyncEntity(ctx, sealed, oldVersion)
++}
++
++// GetUpdatesForType opens each sealed row. A row that does not open, a sealed
++// row with no key, and a row without the magic in a sealed account fail the
++// whole request closed: no entity of it reaches the device.
++func (w *wrapped) GetUpdatesForType(
++	ctx context.Context,
++	dataType int,
++	clientToken int64,
++	fetchFolders bool,
++	clientID string,
++	maxSize int,
++) (bool, []datastore.SyncEntity, error) {
++	more, entities, err := w.Datastore.GetUpdatesForType(ctx, dataType, clientToken, fetchFolders, clientID, maxSize)
++	if err != nil {
++		return more, entities, err
++	}
++	r := RequestFrom(ctx)
++	for i := range entities {
++		e := &entities[i]
++		switch {
++		case IsSealed(e.Specifics):
++			if w.off {
++				return false, nil, failClosed(r, e.ClientID, e.ID, "a sealed row was read with sealing off")
++			}
++			if r == nil || len(r.key) != KeySize || r.ClientID != e.ClientID {
++				return false, nil, failClosed(r, e.ClientID, e.ID, "no key to open a sealed row")
++			}
++			if openEntity(r.key, e) != nil {
++				return false, nil, failClosed(r, e.ClientID, e.ID, "a sealed row does not open")
++			}
++		case w.off:
++		case r == nil:
++			return false, nil, failClosed(r, e.ClientID, e.ID, "no key for this request")
++		case r.Sealer.IsSealedAccount(e.ClientID):
++			return false, nil, failClosed(r, e.ClientID, e.ID, "the magic is missing in a sealed account")
++		}
++	}
++	return more, entities, nil
++}
+diff --git a/ngpseal/wrap_unit_test.go b/ngpseal/wrap_unit_test.go
+new file mode 100644
+index 0000000..cca1391
+--- /dev/null
++++ b/ngpseal/wrap_unit_test.go
+@@ -0,0 +1,94 @@
++package ngpseal
++
++import (
++	"context"
++	"testing"
++
++	"github.com/brave/go-sync/datastore"
++)
++
++// innerCalls is a Datastore that counts the writes that reach it.
++type innerCalls struct {
++	datastore.Datastore
++	writes int
++	rows   []datastore.SyncEntity
++}
++
++func (d *innerCalls) InsertSyncEntity(context.Context, *datastore.SyncEntity) (bool, error) {
++	d.writes++
++	return false, nil
++}
++
++func (d *innerCalls) InsertSyncEntitiesWithServerTags(context.Context, []*datastore.SyncEntity) error {
++	d.writes++
++	return nil
++}
++
++func (d *innerCalls) UpdateSyncEntity(context.Context, *datastore.SyncEntity, int64) (bool, bool, error) {
++	d.writes++
++	return false, false, nil
++}
++
++func (d *innerCalls) GetUpdatesForType(context.Context, int, int64, bool, string, int) (bool, []datastore.SyncEntity, error) {
++	return false, append([]datastore.SyncEntity(nil), d.rows...), nil
++}
++
++func TestNGPUnitNoRequestRecordWritesNothing(t *testing.T) {
++	inner := &innerCalls{}
++	w := Wrap(inner, false)
++	e := &datastore.SyncEntity{ClientID: VectorClientID, ID: "a", Specifics: []byte{1}}
++	ctx := context.Background()
++	if _, err := w.InsertSyncEntity(ctx, e); err == nil {
++		t.Error("insert with no record")
++	}
++	if err := w.InsertSyncEntitiesWithServerTags(ctx, []*datastore.SyncEntity{e}); err == nil {
++		t.Error("server-tag insert with no record")
++	}
++	if _, _, err := w.UpdateSyncEntity(ctx, e, 1); err == nil {
++		t.Error("update with no record")
++	}
++	// A record for another account is refused too.
++	other := WithRequest(ctx, NewRequest(nil, "another", "t", 0, testKey(), nil))
++	if _, err := w.InsertSyncEntity(other, e); err == nil {
++		t.Error("insert into another account")
++	}
++	if inner.writes != 0 {
++		t.Fatalf("%d writes reached the table", inner.writes)
++	}
++}
++
++func TestNGPUnitReadsFailClosed(t *testing.T) {
++	sealed, err := Seal(testKey(), &datastore.SyncEntity{ClientID: VectorClientID, ID: "a", Specifics: []byte{1}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	plain := datastore.SyncEntity{ClientID: VectorClientID, ID: "b", Specifics: []byte{0x0a}}
++
++	// Sealing off: a sealed row fails, an unsealed one is served.
++	off := Wrap(&innerCalls{rows: []datastore.SyncEntity{*sealed}}, true)
++	req := NewRequest(nil, "", "", 0, nil, nil)
++	ctx := WithRequest(context.Background(), req)
++	if _, _, err := off.GetUpdatesForType(ctx, 1, 0, true, VectorClientID, 10); err == nil || !req.Flagged() {
++		t.Fatal("a sealed row was served with sealing off")
++	}
++	off = Wrap(&innerCalls{rows: []datastore.SyncEntity{plain}}, true)
++	if _, rows, err := off.GetUpdatesForType(context.Background(), 1, 0, true, VectorClientID, 10); err != nil || len(rows) != 1 {
++		t.Fatal("an unsealed row was not served with sealing off")
++	}
++
++	// Sealing on: no record, or the wrong key, fails.
++	on := Wrap(&innerCalls{rows: []datastore.SyncEntity{*sealed}}, false)
++	if _, _, err := on.GetUpdatesForType(context.Background(), 1, 0, true, VectorClientID, 10); err == nil {
++		t.Fatal("a sealed row was served with no key")
++	}
++	wrong := make([]byte, KeySize)
++	req = NewRequest(nil, VectorClientID, "", 0, wrong, nil)
++	if _, rows, err := on.GetUpdatesForType(WithRequest(context.Background(), req), 1, 0, true, VectorClientID, 10); err == nil || rows != nil || !req.Flagged() {
++		t.Fatal("a row that does not open was served")
++	}
++	req = NewRequest(nil, VectorClientID, "", 0, testKey(), nil)
++	_, rows, err := on.GetUpdatesForType(WithRequest(context.Background(), req), 1, 0, true, VectorClientID, 10)
++	if err != nil || len(rows) != 1 || rows[0].Specifics[0] != 1 || req.Flagged() {
++		t.Fatalf("a good row was not opened: %v", err)
++	}
++}
+diff --git a/server/ngp_seal.go b/server/ngp_seal.go
+new file mode 100644
+index 0000000..775fd53
+--- /dev/null
++++ b/server/ngp_seal.go
+@@ -0,0 +1,29 @@
++package server
++
++// ngp-sync: the sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012).
++
++import (
++	"context"
++
++	"github.com/rs/zerolog/log"
++
++	"github.com/brave/go-sync/ngpseal"
++)
++
++// mustStartNGPSeal reads the seal's configuration and installs the process's
++// Sealer, or stops go-sync with the reason. With NGP_SEAL=off it warns, on
++// every start, and installs none.
++func mustStartNGPSeal() {
++	cfg, reason := ngpseal.ConfigFromEnv()
++	if cfg == nil {
++		log.Fatal().Str("reason", reason).Msg("ngp seal: go-sync does not start")
++	}
++	if cfg.Off {
++		log.Warn().Msg("ngp seal: NGP_SEAL=off, sealing is OFF; tests only, never production")
++		return
++	}
++	s := ngpseal.New(*cfg, ngpseal.Options{})
++	ngpseal.Use(s)
++	go s.SweepLoop(context.Background())
++	log.Info().Msg("ngp seal: sealing is on")
++}
+diff --git a/server/server.go b/server/server.go
+index 6d5d626..9bf075c 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -126,6 +126,7 @@ func StartServer() {
+ 	subLog := logger.Info().Str("prefix", "main")
+ 	subLog.Msg("Starting server")
+ 
++	mustStartNGPSeal() // ngp-sync: the sync data lock, or no start (0003)
+ 	serverCtx, r := setupRouter(serverCtx, logger)
+ 	startNGPAdmin(serverCtx) // ngp-sync: account deletion, on its own port
+ 

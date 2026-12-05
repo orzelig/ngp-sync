@@ -648,6 +648,7 @@ func (a *App) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
+	a.forgetSyncKeys(xid) // the removed device's sync ends at its next request (vault_forget.go)
 	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }
 
@@ -662,6 +663,7 @@ func (a *App) handleRevokeAll(w http.ResponseWriter, r *http.Request) {
 	}
 	a.dropLinkCodes(xid)
 	a.cancelPendingLinks(xid)
+	a.forgetSyncKeys(xid) // the removed devices' sync ends at their next request (vault_forget.go)
 	http.Redirect(w, r, "/account", http.StatusSeeOther)
 }
 

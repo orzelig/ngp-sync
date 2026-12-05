@@ -5,9 +5,9 @@ name: ngp-sync
 
 services:
   gosync:
-    # Builds brave/go-sync at the ref pinned in .env with the ngp JWT-auth
-    # patch applied (gosync/Dockerfile + gosync/0001-ngp-jwt-auth.patch).
-    # Dual-mode auth: ngp JWTs and Brave-style tokens both work.
+    # Builds brave/go-sync at the ref pinned in .env with the ngp patches
+    # applied (gosync/Dockerfile, gosync/000*.patch). Only ngp JWTs sync:
+    # with the sync data lock (0003, ADR 0010) Brave-style tokens get 401.
     build:
       context: ./gosync
       args:
@@ -31,6 +31,12 @@ services:
       # admin endpoint listens on :8296 on the compose network only. Never
       # publish 8296 and never proxy it: identity is its only caller.
       - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
+      # The sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012):
+      # go-sync asks identity's vault for each account's data key and keeps it
+      # in memory only. It does not start without these, and never with the
+      # vault's master key: that key is named on identity alone.
+      - VAULT_URL=http://identity:8302
+      - VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?set VAULT_INTERNAL_SECRET in .env (openssl rand -hex 32, unlike every other secret)}
     ports:
       - "127.0.0.1:8295:8295"             # local access; Caddy proxies via the compose network
 
@@ -151,6 +157,9 @@ services:
       - AWS_REGION=us-west-2
       - AWS_ENDPOINT=http://gosync-test-dynamo:8000
       - REDIS_URL=gosync-test-redis:6379
+      # Tests only: the existing suites run with sealing off; the seal suite
+      # (ngpseal) installs its own sealer and seals regardless.
+      - NGP_SEAL=off
     command: ["go", "test", "-count=1", "./..."]
 
   gosync-test-dynamo:

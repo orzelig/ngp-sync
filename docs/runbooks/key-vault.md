@@ -3,8 +3,10 @@
 Identity keeps one data key per account in `vault.json`, beside `DATA_FILE`
 on the `identity_data` volume (`/data/vault.json` in the container). Each key
 is wrapped by `VAULT_MASTER_KEY`, which only identity's environment holds.
-go-sync will ask for a key on `POST http://identity:8302/vault/unwrap`, with
-`VAULT_INTERNAL_SECRET` and the device's own sign-in (#30). Design:
+go-sync asks for a key on `POST http://identity:8302/vault/unwrap`, with
+`VAULT_INTERNAL_SECRET` and the device's own sign-in, and seals every synced
+item with it (`gosync/0003-ngp-seal.patch`, "go-sync and the sealed rows"
+below). Design:
 [`docs/design/sync-data-lock.md`](../design/sync-data-lock.md),
 [ADR 0010](../adr/0010-synced-data-is-locked-with-keys-in-a-separate-vault.md),
 [ADR 0015](../adr/0015-the-key-vault-fails-closed-and-identity-stays-up.md).
@@ -167,11 +169,12 @@ What a restore does:
 
 ## Rolling identity back
 
-Until go-sync seals with these keys (#30), rolling identity back to a build
-without the vault is safe: nothing has been sealed. Leave `vault.json` where
-it is, so `cutover` and the keys survive for the next deploy. Once #30 has
-shipped, an identity without the vault stops sync for every sealed account,
-since go-sync can no longer get a key.
+go-sync now seals with these keys (`gosync/0003-ngp-seal.patch`), and it
+needs identity's vault for every sync request. Rolling identity back to a
+build without the vault stops sync for every account: go-sync answers 503,
+since it can no longer get a key. Roll identity back only together with a
+plan for go-sync, and never delete `vault.json`: it holds the only keys that
+open the sealed rows.
 
 ## Account deletion
 
@@ -210,3 +213,132 @@ requests run inside the identity container (Alpine: `sh`, `grep` and busybox
    `403 Forbidden` (the body is `{"error":"device"}`).
 4. Delete the account: `docker compose exec identity grep -c '<client_id>'
    /data/vault.json` prints 0.
+
+## go-sync and the sealed rows
+
+go-sync seals every synced item before it writes it (`gosync/0003-ngp-seal.patch`,
+[ADR 0012](../adr/0012-go-sync-seals-in-a-datastore-wrapper-and-fails-closed.md)):
+a row's `Specifics` starts with the 5-byte magic `00 4E 47 53 01`, and the row
+has no `Name` or `NonUniqueName`. go-sync asks this vault for the account's
+key on a sync request, keeps it in memory for at most 15 minutes, and never
+writes it anywhere. The server holds the keys and can read synced data. A copy
+of the sync table or of Redis on its own shows only ciphertext for contents
+and titles.
+
+### Deploying it
+
+1. **Identity first**, with the vault ready: its log says `vault ready: …`
+   ("What a healthy start logs"). `VAULT_INTERNAL_SECRET` is already in
+   `.env`; go-sync reads the same value.
+2. **Back up the sync table** before go-sync changes it. Stop go-sync so
+   nothing writes while you copy, then copy the DynamoDB data off the VM:
+
+   ```sh
+   docker compose stop gosync
+   docker compose cp dynamo:/data "dynamo-before-seal-$(date -u +%F)"
+   ```
+
+   **That backup holds readable rows.** Keep it off the VM, and delete it once
+   sealing is confirmed (step 5), in any case within 14 days.
+3. **Then go-sync:** `docker compose up -d --build gosync`. Its log says
+   `ngp seal: sealing is on`. It does not start, and logs why, when
+   `VAULT_URL` or `VAULT_INTERNAL_SECRET` is missing, when the secret is
+   shorter than 32 characters or equals `SYNC_JWT_SECRET` or
+   `SYNC_ADMIN_SECRET`, or when `VAULT_MASTER_KEY` is in its environment.
+   Until identity answers, every sync answers 503.
+4. From then on every new write is sealed. An account's older rows are sealed
+   in place after its next sync request, with no version change, so no device
+   downloads anything again. Then the account is marked `sealed` in
+   `vault.json`, and from then on a row without the magic fails its sync.
+5. **Confirm**: count unsealed rows (below) and watch the number go down. Run
+   `seal-idle` (below). Then delete the backup from step 2.
+
+### Counting rows
+
+Run on the VM. The table is `client-entity-dev`; `AE5HUwE=` is the magic in
+base64:
+
+```sh
+docker compose run --rm --entrypoint aws dynamo-init dynamodb scan \
+  --endpoint-url http://dynamo:8000 --table-name client-entity-dev --select COUNT \
+  --filter-expression 'attribute_exists(DataType) AND NOT begins_with(Specifics, :m)' \
+  --expression-attribute-values '{":m":{"B":"AE5HUwE="}}'
+```
+
+`Count` is the number of unsealed rows. The same command without `NOT` counts
+sealed rows. `seal-idle` is not a counting tool: it creates keys.
+
+### Sealing accounts that do not sync: seal-idle
+
+An account that never syncs again keeps readable rows until this runs. Run it
+once after the deploy, and again while its answer says `"done":false`. Do not
+restart go-sync during a run. The secret is read from the container's own
+environment, so it is never typed:
+
+```sh
+docker compose exec gosync sh -c 'wget -qO- -T 1800 --header "Authorization: Bearer $SYNC_ADMIN_SECRET" --post-data "{}" http://localhost:8296/admin/vault/seal-idle'
+```
+
+It answers with nine counts and `done`, and logs the same counts at the end of
+every run (`docker compose logs gosync | grep seal-idle`), so a run whose
+`wget` gave up can still be read:
+
+| Count | Meaning | What to do |
+|---|---|---|
+| `sealed_and_marked` | Sealed and marked in this run | Nothing |
+| `marked_only` | Already sealed; marked, or marked before | Nothing |
+| `skipped` | Has a key and unsealed rows | Its next sync finishes it |
+| `partly_sealed` | Some rows sealed, some not; ClientID in the log | Look the ClientID up in `vault.json` ("sealed without a key" above). With an entry, its next sync finishes it. With none, restore `vault.json` |
+| `unmarked` | Sealed, but the mark failed | Run again |
+| `unsealed` | Got a key and 15 minutes were not enough; ClientID and rows left in the log | Only its own next sync finishes it. Its rows stay readable in the table until then |
+| `sealed_without_key` | Every row sealed, no entry in `vault.json` | Restore `vault.json` from its backup. Never make a key |
+| `errors` | Identity answered 503, or DynamoDB failed | Read both logs, run again |
+| `orphans` | No account owns the partition (a Brave-style token's, for one); ClientID in the log | Its rows stay as they are |
+
+Other answers: 409, a run is already going; 502, with the counts so far,
+identity did not answer or refused `SYNC_ADMIN_SECRET`; 401, the secret is
+wrong. The run never asks identity to open an existing key, and it stops
+starting new accounts 10 minutes after it began.
+
+### No rollback
+
+Once any row is sealed, go-sync must not go back to a build without `0003`:
+that build would send sealed bytes to devices as broken items. Check the
+sealed count first. `NGP_SEAL=off` does not help either: this build refuses
+sealed rows with sealing off, and compose never sets it for `gosync`.
+
+Restoring the sync table from a backup taken before sealing puts rows without
+the magic into marked accounts, and their sync then answers 500. That is one
+more reason to delete that backup once sealing is confirmed.
+
+### When every device gets 503
+
+go-sync's log says which:
+
+- `identity's vault did not answer`: identity is down or restarting.
+- `identity's vault is unavailable`: the vault is off ("vault is off" above),
+  or the account is sealed without a key.
+- `identity refused go-sync's VAULT_INTERNAL_SECRET; the two containers
+  disagree`: they were started with different `.env` values. Restart both
+  from the same `.env`.
+
+### When one account gets 500
+
+go-sync logs `ngp seal: a sealed row does not open` or `ngp seal: the magic is
+missing in a sealed account`, with the ClientID and the item ID. The table
+was written by something other than go-sync, or restored from an older copy.
+Nothing of that request reaches the device, and it writes nothing.
+
+### Removing a device
+
+Identity tells go-sync to forget the account's cached keys after a device is
+removed (`POST gosync:8296/admin/vault/forget`), so the removed device's next
+sync is refused. If that call fails, identity logs `device removal: go-sync
+did not forget the account's keys`, the removal still stands, and the key
+lapses within 15 minutes.
+
+### A limit
+
+Sealing rewrites rows through DynamoDB. The database file under `dynamo_data`
+can keep old bytes in freed pages until they are reused, so a copy of that
+file taken soon after sealing can still hold readable fragments.
