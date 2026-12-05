@@ -67,32 +67,82 @@ On the VM, in the checkout:
   (`docker compose up -d`). Then ask the person to retry from
   id.ngp.one/account/delete. A retry is safe: the wipe is idempotent, and the
   marker is rewritten with the new time.
-- **Rolling back:** roll go-sync and identity back together. A go-sync without
-  `0002` under the new identity makes every deletion sign the person's devices
-  out and then answer 502, and it lets old tokens of already deleted accounts
-  sync again, because the old code ignores the markers (ADR 0008, Rollback).
-  Redeploy go-sync with `0002` as soon as you can; the markers are still in the
-  table and take effect again.
+- **Rolling back:** don't roll back go-sync. Once any row is sealed, a build
+  without `0003` sends sealed bytes to devices as broken items, and it writes
+  readable rows into accounts marked sealed
+  ([“No rollback”](key-vault.md#no-rollback)). The patches apply in order, so
+  a build without `0002` is also a build without `0003`. Such a build would
+  also ignore the deletion markers and let old tokens of deleted accounts sync
+  again (ADR 0008, Rollback). Fix a broken deletion forward. Don't roll
+  identity back to a build without the vault either: sync stops for every
+  account ([“Rolling identity back”](key-vault.md#rolling-identity-back)).
 
 ## If that does not work
 
-Delete the account by hand, in the same order as the page.
+Delete the account by hand, in the same order as the page: cut the devices
+off, wipe, destroy the vault entry, remove the record. Identity is stopped
+before the wipe and stays stopped until the record is gone, for three reasons:
 
-1. **Wipe go-sync from inside the compose network.**
+- A stopped identity issues no token and answers no unwrap. Otherwise a device
+  could refresh and sync after the wipe and write new sealed rows. Once the
+  entry is destroyed, no key opens those rows, and the same person signing up
+  again gets 503 for good.
+- Identity keeps `vault.json` and `identity.json` in memory and rewrites each
+  whole file on its next save. A stopped identity can't overwrite your edit.
+- You have to stop it anyway to edit either file safely.
+
+While identity is stopped, nobody can sign in. Other accounts' sync also starts
+answering 503 as go-sync's cached keys lapse (15 minutes at most). Do the steps
+without a pause.
+
+1. **Work out the account's ClientID** on the VM (`syncClientID`,
+   `identity/dynamo.go`):
 
    ```sh
-   docker compose exec identity sh -c 'wget -qO- --header "Authorization: Bearer $SYNC_ADMIN_SECRET" \
-     --header "Content-Type: application/json" \
-     --post-data "{\"account_id\":\"x:<xid>\"}" http://gosync:8296/admin/account/delete'
+   printf '%s' 'ngp-client-id|x:<xid>' | sha256sum
    ```
 
-   A 200 answer is `{"account_id":…,"deleted_items":N,"deleted_at":…}`.
-2. **Only after a 200, remove the user, its refresh tokens and its
+   The hex before the `-` is `<ClientID>` below.
+2. **Stop identity:** `docker compose stop identity`.
+3. **Wipe go-sync from its own container.** Identity is stopped, so the
+   request runs in `gosync`, which reads the secret from its own environment:
+
+   ```sh
+   docker compose exec gosync sh -c 'wget -qO- --header "Authorization: Bearer $SYNC_ADMIN_SECRET" \
+     --header "Content-Type: application/json" \
+     --post-data "{\"account_id\":\"x:<xid>\"}" http://localhost:8296/admin/account/delete'
+   ```
+
+   A 200 answer is `{"account_id":…,"deleted_items":N,"deleted_at":…}`. On any
+   other answer, start identity again (`docker compose start identity`),
+   change nothing else, and go back to "What to check first".
+4. **Only after a 200, destroy the account's vault entry.** Copy `vault.json`
+   out, remove the entry and copy it back, as in `key-vault.md`, "Recovering an
+   account", (a):
+
+   ```sh
+   docker compose cp identity:/data/vault.json vault-before-delete.json
+   docker run --rm -i ghcr.io/jqlang/jq:1.7.1 'del(.keys["<ClientID>"])' \
+     < vault-before-delete.json > vault-after-delete.json
+   chmod 600 vault-after-delete.json
+   docker compose cp vault-after-delete.json identity:/data/vault.json
+   rm vault-before-delete.json vault-after-delete.json
+   ```
+
+   - The file must stay mode 0600 and owned by identity's user.
+   - If the account has no entry, the file comes out unchanged. That is fine.
+   - Remove both copies at once, because the first still holds the wrapped key.
+   - A `vault.json` backup taken earlier still holds the entry. After a restore,
+     remove it as `key-vault.md`, "Restoring an older vault.json", says.
+5. **With identity still stopped, remove the user, its refresh tokens and its
    `web_sign_ins` entries (match on `x_id`)** from identity's store
    (`/data/identity.json` in the `identity_data` volume), as for a "contact us"
-   deletion today. Then restart identity. A web sign-in left behind no longer
-   signs anyone in, but the privacy page says deleting the account removes it
-   (ADR 0014).
+   deletion today. A web sign-in left behind no longer signs anyone in, but the
+   privacy page says deleting the account removes it (ADR 0014).
+6. **Start identity:** `docker compose start identity`. Check its log against
+   `key-vault.md`, "What a healthy start logs". Then check the entry is gone:
+   `docker compose exec identity grep -c '<ClientID>' /data/vault.json`
+   prints 0.
 
 Never delete the account's rows in DynamoDB directly, and never use
 `ClearServerData` or `DisableSyncChain`. They leave the account disabled for
