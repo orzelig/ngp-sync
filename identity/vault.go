@@ -25,6 +25,7 @@ package main
 // held across the file's save and across no other lock and no HTTP call.
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -51,13 +52,23 @@ const (
 	// legacyTokenWindow is how long after cutover a token without dev is still
 	// unwrapped: the longest lifetime identity ever gave one.
 	legacyTokenWindow = 90 * 24 * time.Hour
-	// vaultProbeTimeout bounds the search for sealed rows before a key is made.
-	// One more DynamoDB call (8 s, dynamo.go) can run past it, and the 503
-	// must still go out inside the vault server's 30 s WriteTimeout.
+	// vaultProbeTimeout bounds one attempt at the search for sealed rows before
+	// a key is made, and it is a hard bound: a DynamoDB call still in flight at
+	// the deadline is abandoned (probeSealedRows). It leaves 5 s inside
+	// go-sync's 25 s wait for the unwrap (gosyncUnwrapWait) for the sign-in
+	// checks and the save, and 10 s inside the vault server's 30 s
+	// WriteTimeout (vaultWriteTimeout) for the 503. An attempt out of time
+	// keeps its cursor for the next (ADR 0016).
 	vaultProbeTimeout = 20 * time.Second
-	dataKeySize       = 32
-	gcmNonceSize      = 12
-	gcmTagSize        = 16
+	// vaultProbeSettle is how long after the vault opens it keeps no probe
+	// cursor. After a restart onto an older vault.json, go-sync can still hold
+	// a key the vault no longer has, for at most unwrapMaxCache seconds in its
+	// cache or 15 minutes in a seal-idle run, and that key could seal a row
+	// behind a cursor. A minute more covers both (ADR 0016).
+	vaultProbeSettle = unwrapMaxCache*time.Second + time.Minute
+	dataKeySize      = 32
+	gcmNonceSize     = 12
+	gcmTagSize       = 16
 )
 
 // sealMagic starts every sealed row's Specifics (the sealed format, ADR 0010).
@@ -69,7 +80,23 @@ var (
 	errNoEntry     = errors.New("no entry")
 	errEntryBroken = errors.New("the entry does not open")
 	errLegacy      = errors.New("token without dev refused")
+	// errProbeOutOfTime is a probe attempt that ran out of time, or whose
+	// request went away: its progress is kept for the next attempt.
+	errProbeOutOfTime = errors.New("the probe ran past its time limit")
 )
+
+// probeFunc reports whether clientID's partition holds a sealed row, starting
+// after from (an ExclusiveStartKey; empty is the beginning). reached is the
+// last LastEvaluatedKey whose page was read in full and held no sealed row,
+// returned with every error; it equals from when no page completed.
+type probeFunc func(ctx context.Context, clientID string, from json.RawMessage) (found bool, reached json.RawMessage, err error)
+
+// probeState is one ClientID's probe cursor, in memory only (ADR 0016). It
+// lives only while the account has had no entry: sealing needs a key, and a
+// key needs an entry, so no row behind it can have become sealed since.
+type probeState struct {
+	cursor json.RawMessage
+}
 
 type vaultEntry struct {
 	V       int        `json:"v"`
@@ -180,7 +207,7 @@ type vaultConfig struct {
 	AdminSecret    string // SYNC_ADMIN_SECRET
 	// Probe reports whether the account's partition holds a sealed row. nil
 	// when the sync table is not configured, which keeps the vault off.
-	Probe func(ctx context.Context, clientID string) (bool, error)
+	Probe probeFunc
 	Now   func() time.Time
 }
 
@@ -196,10 +223,15 @@ type Vault struct {
 	cur            masterKey
 	internalSecret string // "" matches no request
 	adminSecret    string // "" matches no request
-	probe          func(ctx context.Context, clientID string) (bool, error)
+	probe          probeFunc
+	openedAt       time.Time     // when openVault ran: no cursor before vaultProbeSettle after it
+	probeTimeout   time.Duration // vaultProbeTimeout; tests shorten it
 
 	mu   sync.Mutex
 	file vaultFile // only when ready; memory never runs ahead of the file
+	// resume holds each ClientID's probe cursor (ADR 0016). Never saved:
+	// any restart starts every probe over.
+	resume map[string]*probeState
 }
 
 func vaultPathFor(dataFile string) string {
@@ -229,6 +261,7 @@ func openVault(c vaultConfig) *Vault {
 		return v
 	}
 	v.ready, v.cur, v.file, v.probe = true, cur, f, c.Probe
+	v.openedAt, v.probeTimeout, v.resume = v.now(), vaultProbeTimeout, map[string]*probeState{}
 	log.Printf("vault ready: master key version %d, %d entries", cur.version, len(f.Keys))
 	return v
 }
@@ -533,6 +566,8 @@ func (v *Vault) createLocked(clientID string) ([]byte, error) {
 		clear(dk)
 		return nil, err
 	}
+	// From here a row can be sealed anywhere in the partition.
+	delete(v.resume, clientID)
 	return dk, nil
 }
 
@@ -569,6 +604,9 @@ func (v *Vault) Destroy(clientID string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.ready {
+		// The account may have had a key until now: whatever an earlier
+		// probe covered is no longer known to be clean.
+		delete(v.resume, clientID)
 		e, ok := v.file.Keys[clientID]
 		if !ok {
 			return nil
@@ -616,26 +654,69 @@ func (v *Vault) Destroy(clientID string) error {
 }
 
 // probeSealed reports whether clientID's partition already holds a sealed
-// row, within vaultProbeTimeout. It is an HTTP call: no lock is held.
+// row. One call is one attempt of at most v.probeTimeout; an attempt that
+// does not finish keeps its cursor, and the next attempt for the same
+// ClientID carries on from it (ADR 0016). The search is an HTTP call: v.mu is
+// held only to take the cursor and to write it back, never across it.
 func (v *Vault) probeSealed(ctx context.Context, clientID string) (bool, error) {
 	if v.probe == nil {
 		return false, errVaultOff
 	}
-	ctx, cancel := context.WithTimeout(ctx, vaultProbeTimeout)
+	var st *probeState
+	var from json.RawMessage
+	v.mu.Lock()
+	// Within vaultProbeSettle of opening, a key from before the restart may
+	// still be sealing rows: start over and keep nothing.
+	if !v.now().Before(v.openedAt.Add(vaultProbeSettle)) {
+		st = v.resume[clientID]
+		if st == nil {
+			st = &probeState{}
+			v.resume[clientID] = st
+		}
+		from = st.cursor
+	}
+	v.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, v.probeTimeout)
 	defer cancel()
-	return v.probe(ctx, clientID)
+	found, reached, err := v.probe(ctx, clientID, from)
+
+	if st != nil {
+		v.mu.Lock()
+		// A state deleted or replaced meanwhile (an entry was made or
+		// destroyed) is never written back.
+		if v.resume[clientID] == st {
+			switch {
+			case err == nil: // a sealed row found, or the end reached
+				delete(v.resume, clientID)
+			case bytes.Equal(st.cursor, from):
+				st.cursor = reached
+				// Otherwise another attempt moved it first: this one's
+				// progress is dropped, never moved back.
+			}
+		}
+		v.mu.Unlock()
+	}
+	return found, err
 }
 
 // probeSealedRows searches the account's partition in the sync table for a
 // row whose Specifics begins with the seal magic: a base-table Query on
-// ClientID, filtered by begins_with, projecting ID only, following
-// LastEvaluatedKey until the first match or the end of the partition. It only
-// reads (ADR 0008: go-sync is the table's only writer).
-func probeSealedRows(ctx context.Context, d *dynamoClient, clientID string) (bool, error) {
-	var startKey json.RawMessage
+// ClientID, filtered by begins_with, projecting ID only, starting after from
+// and following LastEvaluatedKey until the first match, the end of the
+// partition, or ctx's end. It returns at ctx's end even with a Query in
+// flight: that call ends by itself within the DynamoDB client's timeout
+// (dynamo.go), and its answer is thrown away. reached is as probeFunc says.
+// It only reads (ADR 0008: go-sync is the table's only writer).
+func probeSealedRows(ctx context.Context, d *dynamoClient, clientID string, from json.RawMessage) (bool, json.RawMessage, error) {
+	reached := from
+	type answer struct {
+		raw []byte
+		err error
+	}
 	for {
 		if ctx.Err() != nil {
-			return false, errors.New("the probe ran past its time limit")
+			return false, reached, errProbeOutOfTime
 		}
 		body := map[string]any{
 			"TableName":              d.table,
@@ -651,33 +732,40 @@ func probeSealedRows(ctx context.Context, d *dynamoClient, clientID string) (boo
 				":m": map[string]string{"B": base64.StdEncoding.EncodeToString(sealMagic)},
 			},
 		}
-		if len(startKey) > 0 {
-			body["ExclusiveStartKey"] = startKey
+		if len(reached) > 0 {
+			body["ExclusiveStartKey"] = reached
 		}
 		payload, err := json.Marshal(body)
 		if err != nil {
-			return false, err
+			return false, reached, err
 		}
-		raw, err := d.call("DynamoDB_20120810.Query", payload)
-		if err != nil {
-			return false, errors.New("the sync table query failed")
+		ch := make(chan answer, 1) // buffered: an abandoned call never blocks
+		go func() {
+			raw, err := d.call("DynamoDB_20120810.Query", payload)
+			ch <- answer{raw, err}
+		}()
+		var a answer
+		select {
+		case a = <-ch:
+		case <-ctx.Done():
+			return false, reached, errProbeOutOfTime
 		}
-		if ctx.Err() != nil {
-			return false, errors.New("the probe ran past its time limit")
+		if a.err != nil {
+			return false, reached, errors.New("the sync table query failed")
 		}
 		var out struct {
 			Items            []json.RawMessage `json:"Items"`
 			LastEvaluatedKey json.RawMessage   `json:"LastEvaluatedKey"`
 		}
-		if err := json.Unmarshal(raw, &out); err != nil {
-			return false, errors.New("the sync table answered something unreadable")
+		if err := json.Unmarshal(a.raw, &out); err != nil {
+			return false, reached, errors.New("the sync table answered something unreadable")
 		}
 		if len(out.Items) > 0 {
-			return true, nil
+			return true, reached, nil
 		}
 		if len(out.LastEvaluatedKey) == 0 || string(out.LastEvaluatedKey) == "null" {
-			return false, nil
+			return false, nil, nil
 		}
-		startKey = out.LastEvaluatedKey
+		reached = out.LastEvaluatedKey
 	}
 }
