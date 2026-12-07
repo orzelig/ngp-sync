@@ -39,8 +39,8 @@ const (
 	syncAdminPath    = "/admin/account/delete"
 )
 
-// syncAdminClient calls go-sync's account-deletion endpoint on the compose
-// network (SYNC_ADMIN_URL, http://gosync:8296) with SYNC_ADMIN_SECRET.
+// syncAdminClient calls go-sync's account-deletion endpoint on the backend
+// network (SYNC_ADMIN_URL, http://gosync-backend:8296, ADR 0018) with SYNC_ADMIN_SECRET.
 type syncAdminClient struct {
 	url    string
 	secret string

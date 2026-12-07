@@ -39,7 +39,7 @@ never end-to-end encrypted.
 
 | Service    | What                                                        | Port |
 |------------|-------------------------------------------------------------|------|
-| `gosync`   | [brave/go-sync](https://github.com/brave/go-sync), built from source at the ref pinned in `.env`, with the NGP patches applied (JWT auth, account deletion, and the seal: `VAULT_URL=http://identity:8302` and `VAULT_INTERNAL_SECRET` are required, or it does not start) | 8295 |
+| `gosync`   | [brave/go-sync](https://github.com/brave/go-sync), built from source at the ref pinned in `.env`, with the NGP patches applied (JWT auth, account deletion, and the seal: `VAULT_URL=http://identity-backend:8302` and `VAULT_INTERNAL_SECRET` are required, or it does not start) | 8295 |
 | `dynamo`   | dynamodb-local (JVM capped at 256 MB), data on a volume     | 8000 |
 | `dynamo-init` | one-shot table creation from `gosync/table.json`         | —    |
 | `redis`    | redis 6.2, 64 MB cap, persistence on                        | 6379 |
@@ -100,8 +100,8 @@ refresh token + a short-lived access JWT.
 | `POST /account/revoke` | account page (session + origin + CSRF), form field `id` = the device ID (the refresh token's hash): removes that one device |
 | `GET /pair`         | static page for camera apps: "open NGP on your phone and scan this code there"; never reads or spends a code |
 | `GET /me`           | `Authorization: Bearer <jwt>` → `{handle, name, avatar}` (`name` is the handle for now) |
-| `GET /account/delete`, `POST /account/delete` | Delete my account: a confirmation page, then (session + origin + CSRF) revoke every device, have go-sync wipe the synced data via its admin endpoint on `gosync:8296`, destroy the account's vault entry, and only then delete the account record and clear the session → `/account/deleted`. 502 if the wipe fails (the account stays, devices signed out, retry is safe); 500 if the vault entry cannot be destroyed (the same retry finishes it); 503 without `SYNC_ADMIN_URL`/`SYNC_ADMIN_SECRET` (ADR 0008) |
-| `POST :8302/vault/unwrap`, `/vault/create`, `/vault/sealed` | The key vault, on its own listener on the compose network only (never published or proxied): one data key per account in `vault.json`, wrapped by `VAULT_MASTER_KEY`, which only identity holds. go-sync asks for a key with `VAULT_INTERNAL_SECRET` and the device's access token (#30). The server holds the keys and can read synced data. Setup, backups and rotation: [`docs/runbooks/key-vault.md`](docs/runbooks/key-vault.md) (ADR 0010, ADR 0015) |
+| `GET /account/delete`, `POST /account/delete` | Delete my account: a confirmation page, then (session + origin + CSRF) revoke every device, have go-sync wipe the synced data via its admin endpoint on `gosync-backend:8296` (the `backend` network only, ADR 0018), destroy the account's vault entry, and only then delete the account record and clear the session → `/account/deleted`. 502 if the wipe fails (the account stays, devices signed out, retry is safe); 500 if the vault entry cannot be destroyed (the same retry finishes it); 503 without `SYNC_ADMIN_URL`/`SYNC_ADMIN_SECRET` (ADR 0008) |
+| `POST :8302/vault/unwrap`, `/vault/create`, `/vault/sealed` | The key vault, on its own listener on the `backend` compose network only, which Caddy is not on (never published or proxied, ADR 0018): one data key per account in `vault.json`, wrapped by `VAULT_MASTER_KEY`, which only identity holds. go-sync asks for a key with `VAULT_INTERNAL_SECRET` and the device's access token (#30). The server holds the keys and can read synced data. Setup, backups and rotation: [`docs/runbooks/key-vault.md`](docs/runbooks/key-vault.md) (ADR 0010, ADR 0015) |
 
 `ttl_days` (optional, clamped to 90) mints a long-lived access token — the
 browser patch reads one static token from a file and has no refresh loop yet.

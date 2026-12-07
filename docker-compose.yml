@@ -33,17 +33,25 @@ services:
       - REDIS_URL=redis:6379
       - SYNC_JWT_SECRET=${SYNC_JWT_SECRET:?set SYNC_JWT_SECRET in .env (openssl rand -hex 32)}
       # Account deletion (gosync/0002-ngp-account-delete.patch, ADR 0008): the
-      # admin endpoint listens on :8296 on the compose network only. Never
+      # admin endpoint listens on :8296 on the backend network only, which
+      # Caddy is not on: it binds the backend-only alias (ADR 0018). Never
       # publish 8296 and never proxy it: identity is its only caller.
+      - SYNC_ADMIN_ADDR=gosync-backend:8296
       - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
       # The sync data lock (gosync/0003-ngp-seal.patch, ADR 0010, ADR 0012):
       # go-sync asks identity's vault for each account's data key and keeps it
       # in memory only. It does not start without these, and never with the
       # vault's master key: that key is named on identity alone.
-      - VAULT_URL=http://identity:8302
+      - VAULT_URL=http://identity-backend:8302
       - VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?set VAULT_INTERNAL_SECRET in .env (openssl rand -hex 32, unlike every other secret)}
     ports:
-      - "127.0.0.1:8295:8295"             # local access; Caddy proxies via the compose network
+      - "127.0.0.1:8295:8295"             # local access; Caddy proxies via the edge network
+    # Caddy reaches :8295 on edge; identity, DynamoDB and Redis are reached on
+    # backend, and only by names that exist there (ADR 0018).
+    networks:
+      edge:
+      backend:
+        aliases: [gosync-backend]
 
   dynamo:
     image: amazon/dynamodb-local:latest
@@ -54,6 +62,8 @@ services:
       - JAVA_TOOL_OPTIONS=-Xmx256m        # cap the JVM for the 1 GB e2-micro
     volumes:
       - dynamo_data:/data
+    networks:
+      backend:
 
   dynamo-init:
     # One-shot: creates the go-sync table if it doesn't exist, then exits.
@@ -77,6 +87,8 @@ services:
         else
           echo "table already exists (ok)"
         fi
+    networks:
+      backend:
 
   redis:
     image: redis:6.2-alpine
@@ -84,6 +96,8 @@ services:
     command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction", "--save", "60", "1"]
     volumes:
       - redis_data:/data
+    networks:
+      backend:
 
   identity:
     build: ./identity
@@ -96,13 +110,16 @@ services:
       - X_CLIENT_SECRET=${X_CLIENT_SECRET:-}
       - SYNC_JWT_SECRET=${SYNC_JWT_SECRET:?set SYNC_JWT_SECRET in .env (openssl rand -hex 32)}
       - DEV_MODE=${DEV_MODE:-0}           # 1 enables POST /dev/seed — local testing only
-      # Delete my account calls go-sync's admin endpoint (ADR 0008).
-      - SYNC_ADMIN_URL=http://gosync:8296
+      # Delete my account calls go-sync's admin endpoint (ADR 0008), on the
+      # backend network only (ADR 0018).
+      - SYNC_ADMIN_URL=http://gosync-backend:8296
       - SYNC_ADMIN_SECRET=${SYNC_ADMIN_SECRET:?set SYNC_ADMIN_SECRET in .env (openssl rand -hex 32, not SYNC_JWT_SECRET)}
       # The key vault (vault.go, ADR 0010, docs/runbooks/key-vault.md): its
       # master key is identity's only and is named on no other service. The
-      # vault's routes listen on :8302 on the compose network only: never
+      # vault's routes listen on :8302 on the backend network only, which Caddy
+      # is not on: the listener binds the backend-only alias (ADR 0018). Never
       # publish 8302 and never proxy it.
+      - VAULT_ADDR=identity-backend:8302
       - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?set VAULT_MASTER_KEY in .env (1:<openssl rand -hex 32>, see docs/runbooks/key-vault.md)}
       - VAULT_MASTER_KEY_OLD=${VAULT_MASTER_KEY_OLD:-}   # only while rotating
       - VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?set VAULT_INTERNAL_SECRET in .env (openssl rand -hex 32, unlike every other secret)}
@@ -122,11 +139,21 @@ services:
       # (gcloud compute ssh ngp-sync --tunnel-through-iap -- -N -L 8301:localhost:8301),
       # never exposed on a public interface.
       - "127.0.0.1:8301:8301"
+    # Caddy reaches :8300 on edge; go-sync reaches the vault, and identity
+    # reaches go-sync's admin endpoint and DynamoDB, on backend (ADR 0018).
+    # Neither network is internal: identity reaches X for sign-in.
+    networks:
+      edge:
+      backend:
+        aliases: [identity-backend]
 
   caddy:
     image: caddy:2-alpine
     profiles: ["prod"]
     restart: unless-stopped
+    # Caddy needs no raw sockets; binding 80 and 443 needs NET_BIND_SERVICE,
+    # which it keeps.
+    cap_drop: [NET_RAW]
     ports:
       - "80:80"
       - "443:443"
@@ -140,6 +167,10 @@ services:
       - /var/lib/ngp-update:/srv/ngp/update:ro
       - caddy_data:/data
       - caddy_config:/config
+    # edge only: Caddy has no route to backend, so it cannot reach :8296,
+    # :8302, DynamoDB or Redis (ADR 0018).
+    networks:
+      edge:
 
   # go-sync's tests with the ngp patches applied, including account deletion:
   #   docker compose --profile test run --rm gosync-test
@@ -175,6 +206,15 @@ services:
   gosync-test-redis:
     profiles: ["test"]
     image: redis:6.2-alpine
+
+# Two networks (ADR 0018, docs/runbooks/key-vault.md, "The networks"):
+# edge is where Caddy reaches gosync:8295 and identity:8300; backend is where
+# go-sync and identity reach each other, DynamoDB and Redis. Caddy is on edge
+# only. Neither is internal. The gosync-test services stay on compose's
+# default network.
+networks:
+  edge:
+  backend:
 
 volumes:
   dynamo_data:
