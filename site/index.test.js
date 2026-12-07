@@ -588,12 +588,32 @@ test('privacy.html: Web sign-ins is the bullet after Devices, word for word', ()
   assert.equal(items[devices + 1], WEB_SIGN_INS);
 });
 
-test('privacy.html: Your choices names web sign-ins and Sign out everywhere; the cookie sentence is unchanged', () => {
+// The web viewer (ngp-sync#31, ADR 0013): the account page's line names the
+// four kinds readable on the web, and nothing more. Or approved it on
+// 2026-12-07, with the cleared-history bullet right after it (ADR 0013).
+const ACCOUNT_PAGE_SENTENCE =
+  'Your account page shows what’s synced, lets you read your synced bookmarks, history, open tabs and reading list in any web browser, and lets you remove devices and web sign-ins, sign out everywhere, and log out.';
+const CLEARED_HISTORY_SENTENCE =
+  'History you clear in NGP stays on our servers for up to 14 days, and can show on your account page until then.';
+
+test('privacy.html: the cleared-history bullet is word for word, right after the account-page bullet', () => {
+  const src = read('privacy.html');
+  const body = src.match(/<h2>Your choices<\/h2>\s*<ul>([\s\S]*?)<\/ul>/)[1];
+  const items = [...body.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  const account = items.indexOf(ACCOUNT_PAGE_SENTENCE);
+  assert.ok(account >= 0, 'Your choices has the account-page bullet');
+  assert.equal(items[account + 1], CLEARED_HISTORY_SENTENCE);
+  assert.ok(mainText(src).includes(CLEARED_HISTORY_SENTENCE), 'the sentence is in <main>');
+});
+
+test('privacy.html: Your choices names the web viewer, web sign-ins and Sign out everywhere; the cookie sentence is unchanged', () => {
   const src = read('privacy.html');
   const items = [...src.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
-  assert.ok(items.includes(
+  assert.ok(mainText(src).includes(ACCOUNT_PAGE_SENTENCE), 'the sentence is in <main>');
+  assert.ok(items.includes(ACCOUNT_PAGE_SENTENCE));
+  assert.ok(!items.includes(
     'Your account page shows what’s synced and lets you remove devices and web sign-ins, sign out everywhere, and log out.',
-  ));
+  ), 'the line before the web viewer is gone');
   assert.ok(!items.includes('Your account page shows what’s synced and lets you remove devices and log out.'));
   assert.ok(items.includes(COOKIE_SENTENCE), 'the cookie sentence is word for word');
 });

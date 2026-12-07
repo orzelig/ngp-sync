@@ -15,6 +15,10 @@ before changing it, and what Or has to look at before it merges.
 | `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, destroy the account's vault entry, then delete the record (ADR 0008, ADR 0010, `docs/runbooks/account-deletion.md`) |
 | `identity/vault.go` | The key vault: one data key per account in `vault.json` beside `DATA_FILE`, wrapped by `VAULT_MASTER_KEY`; readiness, rotation, create, mark sealed, destroy; the first-unwrap probe, 20 s an attempt, whose cursor is kept in memory only, per ClientID, and dropped when an entry is made or destroyed, at the probe's end and for 16 minutes after a start (ADR 0010, ADR 0015, ADR 0016, `docs/runbooks/key-vault.md`) |
 | `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`:8302`, compose network only): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
+| `identity/viewer.go` | The web viewer: `GET /account/data` and its four kind pages for a signed-in user, read-only, no script (ADR 0013) |
+| `identity/viewer_read.go` | The viewer's read-only reader of go-sync's table: `Query` on `ClientIDDataTypeMtimeIndex`, `BatchGetItem`, folder tree and device groups (ADR 0013) |
+| `identity/seal.go` | Opens go-sync's sealed rows for the viewer; no seal function outside tests (ADR 0010, ADR 0013) |
+| `identity/pbwire.go` | The viewer's standard-library protobuf wire reader, with each field cited from go-sync's `sync_pb` at `GO_SYNC_REF` |
 | `site/` | ngp.one, static HTML served by Caddy; the download page reads its link and version from the served update manifest (ADR 0003) |
 | `site/tokens.css` | The design-token source: NGP's design3 colours, glass layers, type sizes and font stack as `--ngp-*` custom properties, in one `:root` rule and nothing else (ADR 0004) |
 | `site/update/` | The browser's signed update manifest: now only the seed for an empty `/var/lib/ngp-update` on the VM, which is what ngp.one serves. Never edited by hand |
@@ -114,6 +118,25 @@ It does not cover gosync, which needs DynamoDB and Redis:
   outlived a wipe would lock out the same person signing up again. go-sync's
   production image is built off the VM and loaded there, never built on the
   e2-micro (`docs/runbooks/key-vault.md`, "Deploying it").
+- **The web viewer is GET only and shows four data types only**
+  (`identity/viewer*.go`, ADR 0013): bookmarks 32904, history 963985, open
+  tabs 50119 and reading list 411028, plus history delete directives 150251,
+  read only to leave deleted history off the history page and never shown.
+  A directive is never cut: it is kept whole and budgeted, and matched
+  against every redirect entry; directives Chromium ignores are ignored, and
+  a global-ID directive hides the visits in its range to the URLs its ids
+  name (ADR 0013). Every device processes and deletes its stored directives
+  at each start, so once any of the account's devices restarts a
+  directive's content is gone, and that history shows again until it
+  expires (ADR 0013, "What the history page cannot hide"); no text may say
+  the page always matches the devices. What one view keeps is capped and budgeted (16 MB; past it, 503), so a
+  hostile row cannot make identity run out of memory. Once an account's
+  vault entry is marked sealed, a row without the magic is not shown. It
+  asks the vault in process with `Vault.Get`, after the sign-in check, never creates a data key, and never
+  calls `/vault/unwrap` or `/vault/create`. It reads the sync table with
+  `Query` and `BatchGetItem` only. Identity has no function that seals a row.
+  A change to which kinds the viewer shows changes `site/privacy.html` in the
+  same pull request, with Or's approval.
 - **A session or access token counts only for the account that exists now**
   (`currentAccount`, `identity/session.go`, ADR 0008): a user record, and
   issued no earlier than its `CreatedAt`, in whole seconds. Read a session only
@@ -158,6 +181,9 @@ what that pull request is subject to.
 - `identity/dynamo.go` @orzelig (reads and deletes sync data)
 - `identity/admin*` @orzelig (admin endpoints)
 - `identity/vault*.go` @orzelig (the key vault and its routes)
+- `identity/viewer*.go` @orzelig (the web viewer: a second reader of synced data)
+- `identity/seal*.go` @orzelig (opens sealed rows)
+- `identity/pbwire*.go` @orzelig (parses untrusted bytes)
 - `identity/Dockerfile` @orzelig
 - `Makefile` @orzelig (what ci checks)
 - `.github/` @orzelig
