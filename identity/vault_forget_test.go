@@ -120,7 +120,7 @@ func TestRevokeWithoutSyncAdmin(t *testing.T) {
 func TestGoSyncSealCompose(t *testing.T) {
 	svc := composeServices(t)
 	g, test := svc["gosync"], svc["gosync-test"]
-	for _, want := range []string{"- VAULT_URL=http://identity:8302\n", "- VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?"} {
+	for _, want := range []string{"- VAULT_URL=http://identity-backend:8302\n", "- VAULT_INTERNAL_SECRET=${VAULT_INTERNAL_SECRET:?"} {
 		if !strings.Contains(g, want) {
 			t.Errorf("gosync's environment lacks %q", want)
 		}

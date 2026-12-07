@@ -429,8 +429,8 @@ func TestSyncAdminPortNotPublic(t *testing.T) {
 	for _, m := range composePublishes(string(compose), 8296) {
 		t.Errorf("docker-compose.yml publishes 8296: %q", m)
 	}
-	if !strings.Contains(string(compose), "SYNC_ADMIN_URL=http://gosync:8296") {
-		t.Error("identity is not pointed at gosync:8296 on the compose network")
+	if !strings.Contains(string(compose), "SYNC_ADMIN_URL=http://gosync-backend:8296") {
+		t.Error("identity is not pointed at gosync-backend:8296 on the backend network")
 	}
 	caddy, err := os.ReadFile("../caddy/Caddyfile")
 	if err != nil {

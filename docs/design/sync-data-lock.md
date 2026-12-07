@@ -113,7 +113,7 @@ is **only until the account's seal pass has finished** (below): after that,
 the vault entry records `sealed`, and a row without the magic fails closed like
 a row that does not open. Otherwise anyone who can write the table could
 replace a sealed value with ordinary protobuf and every device would merge it.
-(DynamoDB on the compose network does not authenticate its callers.)
+(DynamoDB on the `backend` network does not authenticate its callers.)
 
 The seal protects the contents and binds each one to its account and item
 (the aad), so a sealed value moved to another row does not open. It does not
@@ -227,13 +227,15 @@ fixed nonce exists only in the test; production code takes no nonce as input.
 
 ## The unwrap contract
 
-Identity serves it on a second listener, `VAULT_ADDR` (default `:8302`), which
-answers only the three routes below. Compose does not publish 8302 and the
+Identity serves it on a second listener, `VAULT_ADDR` (default `:8302`; compose
+sets `identity-backend:8302`, which binds the `backend` network's address only,
+a network Caddy is not on: ADR 0018), which answers only the three routes
+below. Compose does not publish 8302 and the
 Caddyfile does not name it. A test fails if either changes (the same test shape
 as 8296).
 
 ```
-POST http://identity:8302/vault/unwrap
+POST http://identity-backend:8302/vault/unwrap
 Authorization: Bearer <VAULT_INTERNAL_SECRET>
 {"token":"<the access token from the sync request>"}
 
@@ -274,7 +276,7 @@ last one passes:
   user record.
 
 ```
-POST http://identity:8302/vault/create        (the operator's sealing step only)
+POST http://identity-backend:8302/vault/create        (the operator's sealing step only)
 Authorization: Bearer <SYNC_ADMIN_SECRET>
 {"client_id":"<64 hex>"}
 
@@ -304,7 +306,7 @@ Authorization: Bearer <SYNC_ADMIN_SECRET>
   already sealed.
 
 ```
-POST http://identity:8302/vault/sealed        (a seal pass, after a complete walk finds no unsealed row)
+POST http://identity-backend:8302/vault/sealed        (a seal pass, after a complete walk finds no unsealed row)
 
 Form 1, go-sync's seal pass for a syncing account:
 Authorization: Bearer <VAULT_INTERNAL_SECRET>
@@ -509,7 +511,7 @@ A new patch after `0002`, with its code in new files, not extending
       failure, sealed without a key, errors, and orphans.
   - The wipe from #24 also calls `Forget` for the wiped account, and removes
     the ClientID from the `sealed` set (above).
-- **Configuration.** `VAULT_URL=http://identity:8302` and
+- **Configuration.** `VAULT_URL=http://identity-backend:8302` and
   `VAULT_INTERNAL_SECRET` on `gosync`, both required by compose.
   - go-sync does not start without them unless `NGP_SEAL=off` is set.
     `NGP_SEAL=off` is for tests only: the `gosync-test` profile sets it for the

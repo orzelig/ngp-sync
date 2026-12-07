@@ -1,8 +1,9 @@
 # Account deletion fails
 
 Delete my account (id.ngp.one/account → Delete my account) has identity call
-go-sync's admin endpoint, `POST http://gosync:8296/admin/account/delete`
-(ADR 0008).
+go-sync's admin endpoint, `POST http://gosync-backend:8296/admin/account/delete`
+(ADR 0008). The endpoint answers on the `backend` compose network only, which
+Caddy is not on (ADR 0018, `docs/runbooks/key-vault.md`, "The networks").
 
 ## How you know
 
@@ -45,14 +46,15 @@ On the VM, in the checkout:
    `SYNC_ADMIN_SECRET equals SYNC_JWT_SECRET`.
 3. **Is go-sync up, with the endpoint listening?** Run
    `docker compose logs gosync | grep "ngp admin endpoint"` and look for
-   `listening`, with `addr :8296`, and no `stopped` after it. `listening` is
+   `listening`, with `addr gosync-backend:8296`, and no `stopped` after it. `listening` is
    logged only once the port is bound.
 4. **What does the endpoint answer?** From identity's container:
-   `docker compose exec identity wget -qO- --post-data '' http://gosync:8296/admin/account/delete`.
+   `docker compose exec identity wget -qO- --post-data '' http://gosync-backend:8296/admin/account/delete`.
    With no secret, wget should report `401 Unauthorized`. A connection error
    ("Connection refused" or "bad address") means the listener
    is not running, or `SYNC_ADMIN_URL` is wrong. It must be
-   `http://gosync:8296`.
+   `http://gosync-backend:8296`: `gosync:8296` can resolve on the `edge`
+   network, where the port is refused.
 5. **If go-sync answered 500,** check its log for `ngp account delete failed`.
    - A DynamoDB or Redis error: check `docker compose ps dynamo redis`.
    - `partition still has N items after 5 passes`: something kept writing
@@ -110,8 +112,11 @@ without a pause.
    ```sh
    docker compose exec gosync sh -c 'wget -qO- --header "Authorization: Bearer $SYNC_ADMIN_SECRET" \
      --header "Content-Type: application/json" \
-     --post-data "{\"account_id\":\"x:<xid>\"}" http://localhost:8296/admin/account/delete'
+     --post-data "{\"account_id\":\"x:<xid>\"}" http://gosync-backend:8296/admin/account/delete'
    ```
+
+   It uses the backend name, still from go-sync's own container: `localhost`
+   does not answer on 8296.
 
    A 200 answer is `{"account_id":…,"deleted_items":N,"deleted_at":…}`. On any
    other answer, start identity again (`docker compose start identity`),

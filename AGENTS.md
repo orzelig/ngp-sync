@@ -14,7 +14,7 @@ before changing it, and what Or has to look at before it merges.
 | `identity/vault_forget.go` | After a device is removed, asks go-sync to forget the account's cached data keys (ADR 0012) |
 | `identity/account_delete.go` | Delete my account: revoke devices, have go-sync wipe, destroy the account's vault entry, then delete the record (ADR 0008, ADR 0010, `docs/runbooks/account-deletion.md`) |
 | `identity/vault.go` | The key vault: one data key per account in `vault.json` beside `DATA_FILE`, wrapped by `VAULT_MASTER_KEY`; readiness, rotation, create, mark sealed, destroy; the first-unwrap probe, 20 s an attempt, whose cursor is kept in memory only, per ClientID, and dropped when an entry is made or destroyed, at the probe's end and for 16 minutes after a start (ADR 0010, ADR 0015, ADR 0016, `docs/runbooks/key-vault.md`) |
-| `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`:8302`, compose network only): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
+| `identity/vault_http.go` | The vault's listener on `VAULT_ADDR` (`identity-backend:8302`, the `backend` compose network only, ADR 0018): `POST /vault/unwrap`, `/vault/create` and `/vault/sealed` (`docs/design/sync-data-lock.md`, "The unwrap contract") |
 | `identity/viewer.go` | The web viewer: `GET /account/data` and its four kind pages for a signed-in user, read-only, no script (ADR 0013) |
 | `identity/viewer_read.go` | The viewer's read-only reader of go-sync's table: `Query` on `ClientIDDataTypeMtimeIndex`, `BatchGetItem`, folder tree and device groups (ADR 0013) |
 | `identity/seal.go` | Opens go-sync's sealed rows for the viewer; no seal function outside tests (ADR 0010, ADR 0013) |
@@ -86,14 +86,20 @@ It does not cover gosync, which needs DynamoDB and Redis:
   proxied** (ADR 0008). go-sync is the only writer of its table; identity asks
   it to wipe an account through the admin endpoint on `:8296`, with its own
   `SYNC_ADMIN_SECRET` (at least 32 characters, never the JWT secret). A test
-  fails if `docker-compose.yml` publishes 8296 or the Caddyfile names it. Never
+  fails if `docker-compose.yml` publishes 8296 or the Caddyfile names it. The
+  admin listener binds `gosync-backend:8296`, an alias on the `backend`
+  network only, and Caddy is on `edge` only (ADR 0018); identity calls it by
+  that alias, and `identity/compose_networks_test.go` fails if that changes. Never
   use `ClearServerData` or `DisableSyncChain` to delete an account: they
   disable its fixed ClientID for good.
 - **`VAULT_MASTER_KEY` is identity's only, and port 8302 is never published
   or proxied** (ADR 0010, ADR 0015). The master key is never in go-sync's
   environment, never committed, and differs from every other secret; a test
   fails if the `gosync` service names it, or if compose publishes 8302 or the
-  Caddyfile names it. `/vault/create` and the operator form of `/vault/sealed`
+  Caddyfile names it. The vault binds `identity-backend:8302`, an alias on the
+  `backend` network only, and go-sync calls it by that alias; Caddy is on
+  `edge` only and drops `NET_RAW`, and `identity/compose_networks_test.go`
+  fails if any of that changes. `/vault/create` and the operator form of `/vault/sealed`
   take `SYNC_ADMIN_SECRET`, never `VAULT_INTERNAL_SECRET`, and nothing ever
   returns an existing key except a valid sign-in's `/vault/unwrap`. A bad
   vault configuration turns the vault off and leaves identity up. The vault's

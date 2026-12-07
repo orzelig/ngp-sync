@@ -3,7 +3,7 @@
 Identity keeps one data key per account in `vault.json`, beside `DATA_FILE`
 on the `identity_data` volume (`/data/vault.json` in the container). Each key
 is wrapped by `VAULT_MASTER_KEY`, which only identity's environment holds.
-go-sync asks for a key on `POST http://identity:8302/vault/unwrap`, with
+go-sync asks for a key on `POST http://identity-backend:8302/vault/unwrap`, with
 `VAULT_INTERNAL_SECRET` and the device's own sign-in, and seals every synced
 item with it (`gosync/0003-ngp-seal.patch`, "go-sync and the sealed rows"
 below). Design:
@@ -64,7 +64,84 @@ reset.
   deploy) are unwrapped until `cutover` + 90 days, and only when issued before
   `cutover`.
 - `vault ready: master key version <n>, <count> entries`
-- `vault listening on :8302 (compose network only)`
+- `vault listening on identity-backend:8302 (compose network only)`: the
+  listener binds the backend network's address only ("The networks" below)
+
+## The networks
+
+Compose has two networks
+([ADR 0018](../adr/0018-internal-routes-live-on-a-backend-compose-network.md)).
+Neither is `internal`, because identity reaches X for sign-in.
+
+| Network | Services on it | What crosses it |
+|---|---|---|
+| `edge` | `caddy`, `gosync`, `identity` | Caddy's proxying to `gosync:8295` and `identity:8300` |
+| `backend` | `gosync`, `identity`, `dynamo`, `redis`, `dynamo-init` | the vault (`:8302`), go-sync's admin endpoint (`:8296`), DynamoDB and Redis |
+
+The `gosync-test` services name no network and stay on compose's `default`.
+
+**Caddy is on `edge` only**, and it drops `NET_RAW`. It has no route to
+`backend`, so it cannot reach `:8296`, `:8302`, DynamoDB or Redis.
+
+**`:8296` and `:8302` answer on `backend` only.** A service on two networks
+resolves by its service name to an address on either one, so each of the
+two services has one alias that exists on `backend` only: `gosync-backend` and
+`identity-backend`. go-sync's admin listener binds
+`SYNC_ADMIN_ADDR=gosync-backend:8296`, and identity's vault binds
+`VAULT_ADDR=identity-backend:8302`. Each name resolves once, at start, to the
+container's own backend address. The two services call each other only by
+these names (`VAULT_URL=http://identity-backend:8302`,
+`SYNC_ADMIN_URL=http://gosync-backend:8296`). `gosync:8296` and
+`identity:8302` may resolve on `edge` and be refused, and `localhost` no longer
+answers on either port.
+
+A failed bind shows in the log:
+- `vault listener stopped` in identity's log means every sync answers 503
+  ("When every device gets 503").
+- `ngp admin endpoint stopped` in go-sync's log means Delete my account,
+  forget and seal-idle fail, while sync goes on.
+
+### Deploying and undoing it
+
+This change builds no image. On the VM:
+
+```sh
+docker compose --profile prod up -d --no-build
+```
+
+That recreates the containers on the new networks. The old `default` network
+is left behind, and `docker network prune` removes it. To undo, put the
+previous `docker-compose.yml` back and run the same command. Undoing it is a
+compose change, not a go-sync build rollback, so "No rollback" below does not
+apply to it.
+
+### Checking it after a deploy
+
+1. `docker compose --profile prod config` shows `caddy` on `edge` only;
+   `gosync` and `identity` on both, with their aliases under `backend`; and
+   `dynamo`, `redis` and `dynamo-init` on `backend` only.
+2. The listeners bound the backend addresses, and neither logs `stopped`
+   after it:
+
+   ```sh
+   docker compose logs gosync | grep "ngp admin endpoint"    # listening, addr gosync-backend:8296
+   docker compose logs identity | grep "vault listening"     # identity-backend:8302
+   ```
+
+3. Caddy cannot reach either port:
+
+   ```sh
+   docker compose exec caddy wget -qO- -T 3 gosync:8296              # fails to connect
+   docker compose exec caddy wget -qO- -T 3 identity:8302            # fails to connect
+   docker compose exec caddy wget -qO- -T 3 gosync-backend:8296      # bad address
+   docker compose exec caddy wget -qO- -T 3 identity-backend:8302    # bad address
+   ```
+
+4. `docker compose exec caddy grep CapEff /proc/1/status` has bit 13
+   (`NET_RAW`, `0x2000`) clear. ngp.one, sync.ngp.one and id.ngp.one answer
+   over 443.
+5. A browser syncs. Removing a device works, and seal-idle answers, run with
+   its address below.
 
 ## "vault is off"
 
@@ -223,8 +300,11 @@ requests run inside the identity container (Alpine: `sh`, `grep` and busybox
 2. Ask for its key:
 
    ```sh
-   docker compose exec identity sh -c 'wget -qO- --header "Authorization: Bearer $VAULT_INTERNAL_SECRET" --post-data "{\"token\":\"<access token>\"}" http://localhost:8302/vault/unwrap'
+   docker compose exec identity sh -c 'wget -qO- --header "Authorization: Bearer $VAULT_INTERNAL_SECRET" --post-data "{\"token\":\"<access token>\"}" http://identity-backend:8302/vault/unwrap'
    ```
+
+   It runs from the identity container, by the backend name: `localhost` does
+   not answer on 8302.
 
    It answers 200 with `client_id`, `key`, `expires_in` and `sealed`. Do not
    paste the key anywhere.
@@ -397,8 +477,11 @@ restart go-sync during a run. The secret is read from the container's own
 environment, so it is never typed:
 
 ```sh
-docker compose exec gosync sh -c 'wget -qO- -T 1800 --header "Authorization: Bearer $SYNC_ADMIN_SECRET" --post-data "{}" http://localhost:8296/admin/vault/seal-idle'
+docker compose exec gosync sh -c 'wget -qO- -T 1800 --header "Authorization: Bearer $SYNC_ADMIN_SECRET" --post-data "{}" http://gosync-backend:8296/admin/vault/seal-idle'
 ```
+
+It runs from the gosync container, by the backend name: `localhost` does not
+answer on 8296.
 
 It answers with nine counts and `done`, and logs the same counts at the end of
 every run (`docker compose logs gosync | grep seal-idle`), so a run whose
@@ -591,7 +674,7 @@ Find a row's ID with `ddb query --table-name client-entity-dev
 ### Removing a device
 
 Identity tells go-sync to forget the account's cached keys after a device is
-removed (`POST gosync:8296/admin/vault/forget`), so the removed device's next
+removed (`POST gosync-backend:8296/admin/vault/forget`), so the removed device's next
 sync is refused. If that call fails, identity logs `device removal: go-sync
 did not forget the account's keys`, the removal still stands, and the key
 lapses within 15 minutes.
