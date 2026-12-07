@@ -422,12 +422,14 @@ func TestVaultUnwrapRefusals(t *testing.T) {
 		{"10 no entry and a sealed row", func(e *vaultEnv) *httptest.ResponseRecorder {
 			return e.unwrap(valid(e))
 		}, func(c *vaultConfig) {
-			c.Probe = func(context.Context, string) (bool, error) { return true, nil }
+			c.Probe = sealedRowFound
 		}, 503, "unavailable"},
 		{"10 probe fails", func(e *vaultEnv) *httptest.ResponseRecorder {
 			return e.unwrap(valid(e))
 		}, func(c *vaultConfig) {
-			c.Probe = func(context.Context, string) (bool, error) { return false, errors.New("unreachable") }
+			c.Probe = func(_ context.Context, _ string, from json.RawMessage) (bool, json.RawMessage, error) {
+				return false, from, errors.New("unreachable")
+			}
 		}, 503, "unavailable"},
 	}
 	for _, c := range cases {
@@ -549,7 +551,7 @@ func TestVaultCreate(t *testing.T) {
 	assertRefusal(t, off.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)), 503, "unavailable")
 
 	sealed := newVaultEnvWith(t, func(c *vaultConfig) {
-		c.Probe = func(context.Context, string) (bool, error) { return true, nil }
+		c.Probe = sealedRowFound
 	})
 	b := sealed.fileBytes()
 	assertRefusal(t, sealed.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)), 503, "unavailable")
@@ -792,4 +794,98 @@ func TestVaultDocsWording(t *testing.T) {
 	if !strings.Contains(texts["../docs/runbooks/key-vault.md"], "The server holds the keys and can read synced data.") {
 		t.Error("the runbook does not say the server can read synced data")
 	}
+}
+
+// newResumeEnv is a vault whose probe reads f with the real probeSealedRows,
+// past vaultProbeSettle, with a short attempt.
+func newResumeEnv(t *testing.T, f *fakeTable) *vaultEnv {
+	t.Helper()
+	e := newVaultEnvWith(t, func(c *vaultConfig) { c.Probe = f.probe() })
+	e.v.openedAt = time.Now().Add(-vaultProbeSettle)
+	e.v.probeTimeout = 300 * time.Millisecond
+	return e
+}
+
+// The big partition (ADR 0016): more pages than one attempt can read. Each
+// attempt answers 503 and keeps its place, the next carries on from it, and
+// the key is made only once the whole partition has been read.
+func TestVaultProbeResumesAcrossRequests(t *testing.T) {
+	// Six pages; pages 3 and 5 do not answer the first time, so each of the
+	// first two attempts runs out of time.
+	want := []string{",row-1,row-2", "row-2,row-3,row-4", "row-4,row-5"}
+
+	t.Run("unwrap", func(t *testing.T) {
+		logs := captureLog(t)
+		f := newFakeTable(t, 6, 0, 3, 5)
+		e := newResumeEnv(t, f)
+		cid := syncClientID(testXID)
+		_, tok := e.device(time.Hour)
+		for i := 0; i < 2; i++ {
+			assertRefusal(t, e.unwrap(tok), 503, "unavailable")
+			if q := strings.Join(f.queries(), ","); q != want[i] {
+				t.Errorf("attempt %d asked for %q, want %q", i+1, q, want[i])
+			}
+			if _, ok := readVaultFile(t, e.path).Keys[cid]; ok {
+				t.Fatalf("attempt %d made an entry", i+1)
+			}
+		}
+		_, k := decodeUnwrap(t, e.unwrap(tok))
+		if q := strings.Join(f.queries(), ","); q != want[2] {
+			t.Errorf("the last attempt asked for %q, want %q", q, want[2])
+		}
+		if _, ok := readVaultFile(t, e.path).Keys[cid]; !ok || len(k) != 32 {
+			t.Error("the last attempt made no entry")
+		}
+		l := logs.String()
+		if strings.Count(l, "vault: unwrap probe out of time client="+cid+": the next request carries on") != 2 {
+			t.Errorf("log: %s", l)
+		}
+		if strings.Contains(l, "row-") || strings.Contains(l, "probe failed") {
+			t.Errorf("the log names the cursor, or calls a time-out a failure: %s", l)
+		}
+	})
+
+	t.Run("create", func(t *testing.T) {
+		f := newFakeTable(t, 6, 0, 3, 5)
+		e := newResumeEnv(t, f)
+		cid := syncClientID("other")
+		for i := 0; i < 2; i++ {
+			assertRefusal(t, e.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)), 503, "unavailable")
+			if q := strings.Join(f.queries(), ","); q != want[i] {
+				t.Errorf("attempt %d asked for %q, want %q", i+1, q, want[i])
+			}
+		}
+		if rec := e.vpost("/vault/create", testVaultAdmin, clientIDBody(cid)); rec.Code != http.StatusCreated {
+			t.Fatalf("create: %d %s", rec.Code, rec.Body)
+		}
+		if _, ok := readVaultFile(t, e.path).Keys[cid]; !ok {
+			t.Error("create made no entry")
+		}
+	})
+
+	t.Run("a sealed row on a resumed attempt", func(t *testing.T) {
+		logs := captureLog(t)
+		f := newFakeTable(t, 6, 5, 3)
+		e := newResumeEnv(t, f)
+		cid := syncClientID(testXID)
+		_, tok := e.device(time.Hour)
+		before := e.fileBytes()
+		assertRefusal(t, e.unwrap(tok), 503, "unavailable")
+		f.queries()
+		assertRefusal(t, e.unwrap(tok), 503, "unavailable")
+		if q := strings.Join(f.queries(), ","); q != "row-2,row-3,row-4" {
+			t.Errorf("the resumed attempt asked for %q", q)
+		}
+		if !strings.Contains(logs.String(), "vault: unwrap refused client="+cid+": sealed without a key") {
+			t.Errorf("log: %s", logs)
+		}
+		// The find dropped the cursor: the next attempt starts over.
+		assertRefusal(t, e.unwrap(tok), 503, "unavailable")
+		if q := f.queries(); len(q) == 0 || q[0] != "" {
+			t.Errorf("the attempt after a find started at %q", q)
+		}
+		if !bytes.Equal(before, e.fileBytes()) {
+			t.Error("vault.json changed")
+		}
+	})
 }

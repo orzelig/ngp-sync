@@ -30,7 +30,9 @@ below.
 - **Under the default lock the server holds the keys and can read the data.**
   While a signed-in device syncs, go-sync sees the readable data. The lock
   protects against one thing: a copy of the sync table, of Redis, or of
-  identity's volume leaking on its own. A copy of the whole VM disk has the
+  identity's volume leaking on its own. For what a copy of the table still
+  shows readable, see "What is sealed, and what stays readable" below. A copy
+  of the whole VM disk has the
   master key (in `.env`) and the data together, and is not protected.
 - Nothing user-facing changes for the default lock. The privacy page's
   sentence ("it is not end-to-end encrypted: our server holds the keys and can
@@ -51,12 +53,30 @@ titles, not the bookkeeping:
 
 - **Sealed:** `Specifics` (the item itself), `Name` and `NonUniqueName`
   (titles).
-- **Readable in the table:** the account's hashed `ClientID`, the item `ID`,
-  `DataType`, times, `Version`, `Deleted`, `Folder`, `ParentID`,
-  `UniquePosition`, the hashed tags, and the tag, count and marker items (which
-  hold no content). So a table leak still shows how many items of each type an
-  account has and when they changed. The account page's counts keep working
-  from these.
+- **What a copy of the table still shows readable.** Only the rows sealed so
+  far show ciphertext for their contents and titles. This list is the same,
+  item for item, as the one in `docs/runbooks/key-vault.md`, "go-sync and the
+  sealed rows". Change both together.
+  - **Rows not sealed yet.** An account's rows from before the lock stay
+    readable until its next sync's pass seals them. So do the rows of the
+    partitions `seal-idle` leaves:
+    - `skipped`: it has a key and unsealed rows.
+    - `unsealed`: 15 minutes were not enough.
+    - `partly_sealed`.
+    - `orphans`: no account owns the partition, for example a Brave-style
+      token's. Nothing ever seals it.
+  - **The `ClientID`** of every row. It is
+    `hex(sha256("ngp-client-id|x:" + X id))`, with no salt. Anyone who knows or
+    guesses an X id can compute it and find that account's partition.
+  - **The client-tag hashes**, in the rows and in the `Client#` tag items: an
+    unsalted SHA-1 of inputs that can often be guessed.
+  - **The bookkeeping of every row**, sealed or not: the item `ID`,
+    `DataType`, times, `Version`, `Deleted`, `Folder`, `ParentID`,
+    `UniquePosition`, the originator IDs and the server-defined tags. Also
+    the tag, count and marker items.
+
+  So a table leak still shows how many items of each type an account has and
+  when they changed. The account page's counts keep working from these.
 - **Passwords** are already encrypted by the browser with Chromium's keystore
   key, which go-sync derives from `SYNC_JWT_SECRET` (`KeystoreKeyForClient` in
   `gosync/0001-ngp-jwt-auth.patch`). That stays as it is, because changing it
@@ -154,9 +174,23 @@ fixed nonce exists only in the test; production code takes no nonce as input.
   logs the ClientID as **sealed without a key**. A new key would open none of
   those rows, and every row sealed under it would be one the backup cannot
   open; refusing leaves the rows and the file exactly as they were, so
-  restoring `vault.json` from its backup still opens them. A probe that fails
-  (DynamoDB unreachable or an error) or runs past 30 seconds also answers 503
-  and writes nothing; the next request probes again. The probe runs before
+  restoring `vault.json` from its backup still opens them. A probe attempt
+  that fails (DynamoDB unreachable or an error) or runs past 20 seconds
+  (`vaultProbeTimeout`, a hard bound: a DynamoDB call in flight is abandoned)
+  also answers 503 and writes nothing. It keeps, in identity's memory only,
+  the last `LastEvaluatedKey` it read in full, and the next request for the
+  same ClientID carries on from there, so a partition too big for one attempt
+  gets its key after enough retries (ADR 0016). The cursor is safe because
+  sealing needs a key and a key needs an entry: it is dropped when an entry
+  is made or destroyed for the ClientID, when the probe ends (a sealed row
+  found, or the end reached), and by any restart, and an attempt that began
+  before an entry was made and destroyed writes nothing back. For the first
+  16 minutes after the vault opens (`vaultProbeSettle`, go-sync's 900-second
+  key cache plus a minute, which also covers a 15-minute `seal-idle` run), a
+  key from before a restart onto an older `vault.json` may still be sealing
+  rows, so attempts then start from the beginning and keep nothing. The
+  cursor is never in `vault.json`: a restored file would bring back a cursor
+  older than the rows it skips. The probe runs before
   the vault's mutex is taken (it is an HTTP call), and the entry is looked up
   again under the mutex before the insert. A sealed row cannot appear in
   between, because sealing needs a key, and a key needs an entry, which the
@@ -316,6 +350,9 @@ A new patch after `0002`, with its code in new files, not extending
     written. That includes an account whose partition holds sealed rows and
     whose vault entry is missing: its sync request writes nothing and marks
     nothing, so a restored `vault.json` still opens its rows.
+  - go-sync waits 25 seconds for `/vault/unwrap` and `/vault/create`
+    (`UnwrapTimeout`), and 10 for `/vault/sealed`. Identity's probe before a
+    key is made has 20 (`vaultProbeTimeout`), so 25 stays above it (ADR 0012).
   - **Brave-style tokens are refused (401) while sealing is on.** They belong
     to no NGP account, so there is no key to seal their rows with. Left
     unsealed, their contents and titles would be readable in a table leak,
@@ -566,8 +603,8 @@ account record.
     counts are incomplete, with no number presented as the total, so the
     counts and the lists never disagree silently. The wording of that note
     is Or's, with the rest of the viewer's copy. The probe before a key is
-    made has its own bound (30 seconds, under "No key is ever made…"), and
-    answers 503 when it runs out.
+    made has its own bound (20 seconds an attempt, under "No key is ever
+    made…"), and answers 503 when it runs out; the next attempt carries on.
   - It does not use `ClientIDDataTypeMtimeIndex`, which projects only
     `Folder` besides its keys (`gosync/table.json`) and has no `Specifics`.
     Deleted rows are skipped, as for the counts. It opens sealed rows with the

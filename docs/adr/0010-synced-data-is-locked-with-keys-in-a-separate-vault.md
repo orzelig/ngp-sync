@@ -81,8 +81,9 @@ The full design, with the contracts and the follow-on issues' texts, is
   `/vault/create` answer 503 for that ClientID, write no entry and return no
   key, and identity logs it as sealed without a key. The sync request writes
   nothing and marks nothing, and restoring `vault.json` from its backup still
-  opens the sealed rows. A probe that fails or runs past 30 seconds answers
-  503 too.
+  opens the sealed rows. A probe that fails or runs past 20 seconds answers
+  503 too, and go-sync waits 25 seconds for `/vault/unwrap` and
+  `/vault/create` (ADR 0012).
 - **The master key is versioned for rotation.** Each entry records the version
   that wrapped it. Rotation sets the new key and `VAULT_MASTER_KEY_OLD`, and
   identity re-wraps at start; it never touches or wipes synced data. **Cloud
