@@ -143,8 +143,11 @@ services:
 
   # go-sync's tests with the ngp patches applied, including account deletion:
   #   docker compose --profile test run --rm gosync-test
-  # They reset tables and flush Redis, so they get their own in-memory DynamoDB
-  # and Redis with no volumes, never the real dynamo or redis above.
+  # They reset tables and flush Redis, so they get their own DynamoDB and Redis
+  # with no volumes, never the real dynamo or redis above. The test DynamoDB
+  # keeps its tables on disk in the container's /tmp, as go-sync's own CI does:
+  # the tests expect each commit to get its own millisecond, and in memory a
+  # fast runner can fit two commits into one (ADR 0017).
   gosync-test:
     profiles: ["test"]
     build:
@@ -170,7 +173,7 @@ services:
   gosync-test-dynamo:
     profiles: ["test"]
     image: amazon/dynamodb-local:latest
-    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb"]
+    command: ["-jar", "DynamoDBLocal.jar", "-sharedDb", "-dbPath", "/tmp"]
 
   gosync-test-redis:
     profiles: ["test"]
