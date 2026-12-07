@@ -138,6 +138,7 @@ func main() {
 	app.registerDeviceLinkRoutes(mux)    // the phone's poll, Confirm and Cancel (devicelink.go)
 	app.registerAccountDeleteRoutes(mux) // Delete my account (account_delete.go, ADR 0008)
 	app.registerWebSignInRoutes(mux)     // remove a web sign-in, Sign out everywhere (websignin.go, ADR 0014)
+	registerViewerRoutes(mux, app)       // the read-only web viewer at /account/data (viewer.go, ADR 0013)
 
 	// Anonymous, hardened telemetry sink (see telemetry.go). Currently the
 	// opt-in settings-reset report the NGP browser POSTs. Decoupled from the
@@ -751,6 +752,7 @@ var accountTmpl = template.Must(template.New("account").Parse(`<!doctype html>
   {{else}}
   <div class="card"><p class="note">Your data syncs through <b>sync.ngp.one</b>, encrypted in transit, and is managed in the NGP browser. It isn&rsquo;t end-to-end encrypted, so NGP&rsquo;s server can read it. Live item counts are temporarily unavailable.</p></div>
   {{end}}
+  <p class="note sub"><a href="/account/data">Read your bookmarks, history, open tabs and reading list</a></p>
 
   {{if .Pending}}
   <h2>Waiting for you to confirm ({{len .Pending}})</h2>
