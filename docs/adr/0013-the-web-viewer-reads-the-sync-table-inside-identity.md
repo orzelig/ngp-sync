@@ -111,7 +111,16 @@ them, and this record keeps them.
   `GO_SYNC_REF` and Chromium 156's. The viewer cannot close it alone: it needs
   go-sync to apply directives itself (deleting the covered history rows) or
   to keep a deleted directive's content, a change under `gosync/` and Or's to
-  decide. Until then, Or accepts the gap or the history page is held back.
+  decide.
+- **Cleared history is disclosed, not patched away (Or, 2026-12-07).** go-sync
+  stores Chromium's history delete notes but does not apply them, so cleared
+  history stays on the server until it expires, 14 days after it was written;
+  the viewer hides what the devices deleted only while the note still exists.
+  NGP says so instead of patching go-sync: the history page always shows
+  "History you clear in NGP can show here for up to 14 days.", and the
+  privacy page has a bullet that the server keeps cleared history for up to
+  14 days. A go-sync patch that applies the notes is the way to remove the
+  delay later.
 - **Once an account's vault entry is marked sealed, a row without the magic
   could not be shown**, as go-sync's own response guard refuses it (ADR 0012).
   Before the mark, such a row is read as it is.

@@ -363,6 +363,41 @@ func TestViewerReadingListStatus(t *testing.T) {
 	}
 }
 
+// Or's disclosure (2026-12-07, ADR 0013): the history page says, right under
+// its heading and in the note style, that cleared history can show, with rows
+// or without; no other viewer page says it.
+func TestViewerHistoryClearedLine(t *testing.T) {
+	const line = "History you clear in NGP can show here for up to 14 days."
+	if historyClearedLine != line {
+		t.Fatalf("the line is %q, want %q", historyClearedLine, line)
+	}
+	want := "<h1>History</h1>\n<p class=\"note\">" + line + "</p>"
+	for _, seeded := range []bool{false, true} {
+		e := newViewerEnv(t)
+		if seeded {
+			e.seedAll(e.dataKey())
+		}
+		c := e.sessionCookie()
+		for _, p := range viewerPaths {
+			rec := e.get(p, c)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("seeded=%v GET %s: %d", seeded, p, rec.Code)
+			}
+			body := rec.Body.String()
+			if p == "/account/data/history" {
+				if !strings.Contains(body, want) {
+					t.Errorf("seeded=%v: the history page lacks %q under its heading:\n%s", seeded, want, body)
+				}
+				if strings.Count(body, line) != 1 {
+					t.Errorf("seeded=%v: the line appears %d times", seeded, strings.Count(body, line))
+				}
+			} else if strings.Contains(body, line) || strings.Contains(body, "History you clear") {
+				t.Errorf("seeded=%v: %s carries the history line", seeded, p)
+			}
+		}
+	}
+}
+
 // encodings of a marker a page must not hold in any form.
 func leaks(body string, secrets ...[]byte) []string {
 	var out []string

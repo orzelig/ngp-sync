@@ -25,6 +25,10 @@ import (
 	"time"
 )
 
+// historyClearedLine is Or's wording (2026-12-07): the history page says,
+// always, that history cleared in NGP can still show here (ADR 0013).
+const historyClearedLine = "History you clear in NGP can show here for up to 14 days."
+
 const (
 	viewerReadSlots   = 2
 	viewerSlotWait    = 5 * time.Second
@@ -338,7 +342,9 @@ func (v *viewer) handleKind(w http.ResponseWriter, r *http.Request) {
 		Page:     &page,
 	}
 	if k == kindHistory {
-		view.Notes = []string{"Sync keeps the last 14 days of history.", "Times are in UTC."}
+		// Or's disclosure (2026-12-07, ADR 0013): go-sync keeps cleared
+		// history until it expires, so this line is always shown, first.
+		view.Notes = []string{historyClearedLine, "Sync keeps the last 14 days of history.", "Times are in UTC."}
 	}
 	if page.Hidden > 0 {
 		view.Hidden = hiddenLine(page.Hidden)
