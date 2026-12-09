@@ -1,11 +1,14 @@
-// Command manifest-pull keeps ngp.one's update manifest current.
+// Command manifest-pull keeps ngp.one's update manifests current.
 //
-// It asks GitHub for the latest release of orzelig/ngp-releases, downloads its
-// macos-arm64.json asset, verifies the ed25519 signature against the key pinned
-// below, and installs it into the served directory only when its version is
-// strictly newer than the one already there. GitHub is trusted for
+// For each source in the fixed table below (the browser's macos-arm64.json
+// from orzelig/ngp-releases, the phone's android.json from
+// orzelig/ngp-phone-releases), it asks GitHub for the latest release,
+// downloads the manifest asset, verifies the ed25519 signature against that
+// source's pinned key, and installs it into the served directory only when its
+// version is strictly newer than the one already there. GitHub is trusted for
 // availability, never for content: what is written is the four verified
-// fields, nothing else.
+// fields, nothing else. The sources are independent: a failure in one never
+// stops or touches the other, and the run fails if any failed (ADR 0019).
 //
 // It runs every 15 minutes from provision/systemd/ngp-manifest-pull.timer, in a
 // one-shot container that mounts only the served directory. See
@@ -32,17 +35,23 @@ import (
 	"time"
 )
 
-// The source and the trust anchor are constants on purpose: no flag, no
+// The sources and their trust anchors are constants on purpose: no flag, no
 // environment variable and no token can point the tool at another key or
-// another repository.
+// another repository. Each platform has its own key, so a manifest signed for
+// one never verifies for the other (the signed text names no platform).
 const (
+	// The browser: macos-arm64.json from orzelig/ngp-releases.
 	pinnedPublicKeyHex = "cb0a6ad9c76683b4f3b4e0785870a7123772ccf1797b17532d199d492aa985b6"
-	githubAPIBase      = "https://api.github.com"
 	releasesRepo       = "orzelig/ngp-releases"
 	assetName          = "macos-arm64.json"
 
+	// The phone: android.json from orzelig/ngp-phone-releases.
+	phonePublicKeyHex = "10142f1ade6880bd269be8cb0feb12785d80885d8275950c3cc7cdd697ff7307"
+	phoneReleasesRepo = "orzelig/ngp-phone-releases"
+	phoneAssetName    = "android.json"
+
+	githubAPIBase   = "https://api.github.com"
 	signatureDomain = "ngp-update-manifest-v1"
-	tempPattern     = "." + assetName + ".tmp-*"
 	userAgent       = "ngp-manifest-pull"
 
 	maxReleaseBytes  = 1 << 20  // the release JSON
@@ -50,46 +59,98 @@ const (
 	runTimeout       = 60 * time.Second
 )
 
+// source is one platform's manifest: where it comes from, the key it must
+// verify against, and how its version is read. A source never parses with
+// another's version rule.
+type source struct {
+	asset  string
+	repo   string
+	keyHex string
+	parse  func(string) (version, error)
+}
+
+// sources is the fixed table the puller runs, in this order.
+var sources = []source{
+	{asset: assetName, repo: releasesRepo, keyHex: pinnedPublicKeyHex, parse: parseVersion},
+	{asset: phoneAssetName, repo: phoneReleasesRepo, keyHex: phonePublicKeyHex, parse: parsePhoneVersion},
+}
+
 type config struct {
 	apiBase string
 	repo    string
 	asset   string
 	pubKey  ed25519.PublicKey
+	parse   func(string) (version, error)
 	dir     string
 	client  *http.Client
 }
+
+// newConfig builds one source's config. A malformed pinned key fails that
+// source only.
+func newConfig(src source, apiBase, dir string, client *http.Client) (config, error) {
+	key, err := hex.DecodeString(src.keyHex)
+	if err != nil || len(key) != ed25519.PublicKeySize {
+		return config{}, errors.New("pinned public key is malformed")
+	}
+	return config{
+		apiBase: apiBase,
+		repo:    src.repo,
+		asset:   src.asset,
+		pubKey:  ed25519.PublicKey(key),
+		parse:   src.parse,
+		dir:     dir,
+		client:  client,
+	}, nil
+}
+
+// tempPattern is the asset's own temp-file pattern, so one source never
+// removes or renames another's files.
+func tempPattern(asset string) string { return "." + asset + ".tmp-*" }
 
 // rename is os.Rename, a variable so a test can make the final step fail.
 var rename = os.Rename
 
 func main() {
-	dir := flag.String("dir", "/update", "directory holding the served "+assetName)
+	dir := flag.String("dir", "/update", "directory holding the served manifests")
 	flag.Parse()
 
 	log.SetFlags(0) // journald adds the timestamp
 	log.SetPrefix("manifest-pull: ")
 
-	key, err := hex.DecodeString(pinnedPublicKeyHex)
-	if err != nil || len(key) != ed25519.PublicKeySize {
-		log.Fatalf("failed: pinned public key is malformed")
+	lines, failed := runAll(context.Background(), sources, githubAPIBase, *dir, &http.Client{})
+	for _, l := range lines {
+		log.Print(l)
 	}
-	cfg := config{
-		apiBase: githubAPIBase,
-		repo:    releasesRepo,
-		asset:   assetName,
-		pubKey:  ed25519.PublicKey(key),
-		dir:     *dir,
-		client:  &http.Client{},
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
-	msg, err := run(ctx, cfg)
-	if err != nil {
-		log.Printf("failed: %v", err)
+	if failed {
 		os.Exit(1)
 	}
-	log.Print(msg)
+}
+
+// runAll pulls each source in order, each with its own runTimeout, and never
+// stops at a failure. It returns one line per source, "<asset>: <result>",
+// and whether any source failed.
+func runAll(parent context.Context, srcs []source, apiBase, dir string, client *http.Client) ([]string, bool) {
+	var lines []string
+	failed := false
+	for _, src := range srcs {
+		msg, err := runSource(parent, src, apiBase, dir, client)
+		if err != nil {
+			failed = true
+			msg = "failed: " + err.Error()
+		}
+		lines = append(lines, src.asset+": "+msg)
+	}
+	return lines, failed
+}
+
+func runSource(parent context.Context, src source, apiBase, dir string, client *http.Client) (string, error) {
+	cfg, err := newConfig(src, apiBase, dir, client)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(parent, runTimeout)
+	defer cancel()
+	return run(ctx, cfg)
 }
 
 // manifest is the signed update manifest. Field order is the order it is
@@ -101,12 +162,12 @@ type manifest struct {
 	Sig     string `json:"sig"`
 }
 
-// run does one pull and returns the line to log on success.
+// run does one source's pull and returns the line to log on success.
 func run(ctx context.Context, cfg config) (string, error) {
-	removeStaleTemps(cfg.dir)
+	removeStaleTemps(cfg.dir, cfg.asset)
 
 	served := filepath.Join(cfg.dir, cfg.asset)
-	cur, err := servedVersion(served)
+	cur, err := servedVersion(served, cfg.parse)
 	if err != nil {
 		return "", err
 	}
@@ -122,7 +183,7 @@ func run(ctx context.Context, cfg config) (string, error) {
 	if err := verify(cfg.pubKey, m); err != nil {
 		return "", fmt.Errorf("release %s: %w", tag, err)
 	}
-	newV, err := parseVersion(m.Version)
+	newV, err := cfg.parse(m.Version)
 	if err != nil {
 		return "", fmt.Errorf("release %s: %w", tag, err)
 	}
@@ -136,7 +197,7 @@ func run(ctx context.Context, cfg config) (string, error) {
 		}
 	}
 
-	if err := install(cfg.dir, served, m); err != nil {
+	if err := install(cfg.dir, served, cfg.asset, m); err != nil {
 		return "", err
 	}
 	was := "none"
@@ -148,9 +209,10 @@ func run(ctx context.Context, cfg config) (string, error) {
 
 // removeStaleTemps deletes temp files a killed earlier run left behind.
 // systemd never starts a one-shot unit that is still running, so none of them
-// belongs to a live run.
-func removeStaleTemps(dir string) {
-	stale, _ := filepath.Glob(filepath.Join(dir, tempPattern))
+// belongs to a live run. Only this asset's temps are swept, never another
+// source's.
+func removeStaleTemps(dir, asset string) {
+	stale, _ := filepath.Glob(filepath.Join(dir, tempPattern(asset)))
 	for _, p := range stale {
 		_ = os.Remove(p)
 	}
@@ -159,7 +221,7 @@ func removeStaleTemps(dir string) {
 // servedVersion reads the version of the manifest being served. A missing or
 // unparsable file has no version (nil) and will be replaced; any other read
 // error is a failure, since not knowing what is served risks a downgrade.
-func servedVersion(path string) (*version, error) {
+func servedVersion(path string, parse func(string) (version, error)) (*version, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -173,7 +235,7 @@ func servedVersion(path string) (*version, error) {
 	if json.Unmarshal(b, &m) != nil {
 		return nil, nil
 	}
-	v, err := parseVersion(m.Version)
+	v, err := parse(m.Version)
 	if err != nil {
 		return nil, nil
 	}
@@ -195,6 +257,10 @@ type release struct {
 // The asset is fetched by its numeric id, so no URL from a response is used.
 func fetchLatest(ctx context.Context, cfg config) (string, []byte, error) {
 	body, err := get(ctx, cfg, "/repos/"+cfg.repo+"/releases/latest", "application/vnd.github+json", maxReleaseBytes)
+	var se *statusError
+	if errors.As(err, &se) && se.code == http.StatusNotFound {
+		return "", nil, fmt.Errorf("latest release: %w (%s has no release yet, or is not public)", err, cfg.repo)
+	}
 	if err != nil {
 		return "", nil, fmt.Errorf("latest release: %w", err)
 	}
@@ -222,6 +288,14 @@ func fetchLatest(ctx context.Context, cfg config) (string, []byte, error) {
 	return rel.TagName, raw, nil
 }
 
+// statusError is a non-200 answer from GitHub.
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
 func get(ctx context.Context, cfg config, path, accept string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.apiBase+path, nil)
 	if err != nil {
@@ -246,7 +320,7 @@ func get(ctx context.Context, cfg config, path, accept string, limit int64) ([]b
 			}
 			msg += ")"
 		}
-		return nil, errors.New(msg)
+		return nil, &statusError{code: resp.StatusCode, msg: msg}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -315,13 +389,19 @@ func verify(pub ed25519.PublicKey, m manifest) error {
 	return nil
 }
 
-// version is <a>.<b>.<c>.<d>-ngp.<n>: the Chromium version, then NGP's own
-// build number.
+// version is a parsed manifest version: its numeric parts, compared in order,
+// and its text as logged. Each source has its own rule (parseVersion for the
+// browser, parsePhoneVersion for the phone); only versions read by the same
+// rule are ever compared.
 type version struct {
-	chromium [4]uint32
-	ngp      uint32
+	parts []uint32
+	text  string
 }
 
+func (v version) String() string { return v.text }
+
+// The browser's version is <a>.<b>.<c>.<d>-ngp.<n>: the Chromium version, then
+// NGP's own build number.
 var versionRE = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)\.(\d+)-ngp\.(\d+)$`)
 
 func parseVersion(s string) (version, error) {
@@ -329,7 +409,7 @@ func parseVersion(s string) (version, error) {
 	if g == nil {
 		return version{}, fmt.Errorf("version %q is not <a>.<b>.<c>.<d>-ngp.<n>", s)
 	}
-	var n [5]uint32
+	n := make([]uint32, 5)
 	for i := range n {
 		x, err := strconv.ParseUint(g[i+1], 10, 32)
 		if err != nil {
@@ -337,29 +417,42 @@ func parseVersion(s string) (version, error) {
 		}
 		n[i] = uint32(x)
 	}
-	return version{chromium: [4]uint32{n[0], n[1], n[2], n[3]}, ngp: n[4]}, nil
+	return version{parts: n, text: fmt.Sprintf("%d.%d.%d.%d-ngp.%d", n[0], n[1], n[2], n[3], n[4])}, nil
 }
 
-func (v version) String() string {
-	c := v.chromium
-	return fmt.Sprintf("%d.%d.%d.%d-ngp.%d", c[0], c[1], c[2], c[3], v.ngp)
+// The phone's version is MAJOR.MINOR.PATCH, each part 0 to 99, as ngp-phone's
+// Update.VERSION. It is shown as the release gave it.
+var phoneVersionRE = regexp.MustCompile(`^(\d{1,2})\.(\d{1,2})\.(\d{1,2})$`)
+
+func parsePhoneVersion(s string) (version, error) {
+	g := phoneVersionRE.FindStringSubmatch(s)
+	if g == nil {
+		return version{}, fmt.Errorf("version %q is not MAJOR.MINOR.PATCH, each part 0 to 99", s)
+	}
+	n := make([]uint32, 3)
+	for i := range n {
+		x, _ := strconv.ParseUint(g[i+1], 10, 32) // at most two digits
+		n[i] = uint32(x)
+	}
+	return version{parts: n, text: s}, nil
 }
 
-// compareVersions orders by the Chromium parts numerically, then the ngp
-// number: -1 if a < b, 0 if equal, 1 if a > b.
+// compareVersions orders by the parts numerically, in order (for the browser,
+// the Chromium parts and then the ngp number): -1 if a < b, 0 if equal, 1 if
+// a > b.
 func compareVersions(a, b version) int {
-	for i := range a.chromium {
-		if a.chromium[i] != b.chromium[i] {
-			if a.chromium[i] < b.chromium[i] {
+	for i := 0; i < len(a.parts) && i < len(b.parts); i++ {
+		if a.parts[i] != b.parts[i] {
+			if a.parts[i] < b.parts[i] {
 				return -1
 			}
 			return 1
 		}
 	}
 	switch {
-	case a.ngp < b.ngp:
+	case len(a.parts) < len(b.parts):
 		return -1
-	case a.ngp > b.ngp:
+	case len(a.parts) > len(b.parts):
 		return 1
 	}
 	return 0
@@ -380,12 +473,12 @@ func encodeManifest(m manifest) ([]byte, error) {
 // install replaces the served manifest atomically: a temp file in the same
 // directory, fsync, rename over it, fsync the directory. On any error the temp
 // file is removed and the served file is left as it was.
-func install(dir, served string, m manifest) (err error) {
+func install(dir, served, asset string, m manifest) (err error) {
 	data, err := encodeManifest(m)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, tempPattern)
+	f, err := os.CreateTemp(dir, tempPattern(asset))
 	if err != nil {
 		return fmt.Errorf("install: %w", err)
 	}

@@ -150,26 +150,29 @@ func TestVersionOrder(t *testing.T) {
 	}
 }
 
-// fakeGitHub serves /releases/latest and one asset, as api.github.com does.
+// fakeGitHub serves one repository's /releases/latest and one asset, as
+// api.github.com does.
 type fakeGitHub struct {
 	srv        *httptest.Server
+	repo       string
 	tag        string
 	prerelease bool
 	assetName  string
 	asset      []byte
 	latestCode int
 	requests   []string
+	handler    http.HandlerFunc
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
-	f := &fakeGitHub{tag: "v156.0.8078.80-ngp.30", assetName: assetName, latestCode: 200}
-	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	f := &fakeGitHub{repo: releasesRepo, tag: "v156.0.8078.80-ngp.30", assetName: assetName, latestCode: 200}
+	f.handler = func(w http.ResponseWriter, r *http.Request) {
 		f.requests = append(f.requests, r.URL.Path)
 		if r.Header.Get("User-Agent") != userAgent {
 			t.Errorf("User-Agent = %q", r.Header.Get("User-Agent"))
 		}
 		switch r.URL.Path {
-		case "/repos/" + releasesRepo + "/releases/latest":
+		case "/repos/" + f.repo + "/releases/latest":
 			if f.latestCode != 200 {
 				w.Header().Set("X-RateLimit-Reset", "1794730000")
 				w.WriteHeader(f.latestCode)
@@ -184,7 +187,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 					{"id": 42, "name": f.assetName, "state": "uploaded"},
 				},
 			})
-		case "/repos/" + releasesRepo + "/releases/assets/42":
+		case "/repos/" + f.repo + "/releases/assets/42":
 			if r.Header.Get("Accept") != "application/octet-stream" {
 				t.Errorf("asset Accept = %q", r.Header.Get("Accept"))
 			}
@@ -192,13 +195,54 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	}
+	f.srv = httptest.NewServer(f.handler)
 	t.Cleanup(f.srv.Close)
 	return f
 }
 
+// newPhoneGitHub is a fakeGitHub for the phone's repository and asset.
+func newPhoneGitHub(t *testing.T) *fakeGitHub {
+	f := newFakeGitHub(t)
+	f.repo, f.tag, f.assetName = phoneReleasesRepo, "v1.2.3", phoneAssetName
+	return f
+}
+
+// bothGitHub is one API base serving each fake's repository, as GitHub does.
+func bothGitHub(t *testing.T, fakes ...*fakeGitHub) *httptest.Server {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, f := range fakes {
+			if strings.HasPrefix(r.URL.Path, "/repos/"+f.repo+"/") {
+				f.handler(w, r)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 func testConfig(f *fakeGitHub, pub ed25519.PublicKey, dir string) config {
-	return config{apiBase: f.srv.URL, repo: releasesRepo, asset: assetName, pubKey: pub, dir: dir, client: f.srv.Client()}
+	return config{apiBase: f.srv.URL, repo: releasesRepo, asset: assetName, pubKey: pub, parse: parseVersion, dir: dir, client: f.srv.Client()}
+}
+
+// browserSource and phoneSource are the table's two sources with a test key.
+func browserSource(pub ed25519.PublicKey) source {
+	return source{asset: assetName, repo: releasesRepo, keyHex: hex.EncodeToString(pub), parse: parseVersion}
+}
+
+func phoneSource(pub ed25519.PublicKey) source {
+	return source{asset: phoneAssetName, repo: phoneReleasesRepo, keyHex: hex.EncodeToString(pub), parse: parsePhoneVersion}
+}
+
+func sourceConfig(t *testing.T, f *fakeGitHub, src source, dir string) config {
+	t.Helper()
+	cfg, err := newConfig(src, f.srv.URL, dir, f.srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
 }
 
 func mustJSON(t *testing.T, v any) []byte {
@@ -233,12 +277,22 @@ func assertBytes(t *testing.T, path string, want []byte) {
 
 func assertOnlyServed(t *testing.T, dir string) {
 	t.Helper()
+	assertOnly(t, dir, assetName)
+}
+
+// assertOnly fails if dir holds anything but the named files.
+func assertOnly(t *testing.T, dir string, names ...string) {
+	t.Helper()
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ok := map[string]bool{}
+	for _, n := range names {
+		ok[n] = true
+	}
 	for _, e := range ents {
-		if e.Name() != assetName {
+		if !ok[e.Name()] {
 			t.Errorf("unexpected entry left in dir: %s", e.Name())
 		}
 	}
@@ -516,4 +570,448 @@ func TestNoKeyOrSourceOption(t *testing.T) {
 	if !strings.Contains(s, `pinnedPublicKeyHex = "`+hex.EncodeToString(pinnedKey(t))+`"`) {
 		t.Error("pinned key is not a constant in main.go")
 	}
+	for _, lit := range []string{
+		`phonePublicKeyHex = "10142f1ade6880bd269be8cb0feb12785d80885d8275950c3cc7cdd697ff7307"`,
+		`releasesRepo       = "orzelig/ngp-releases"`,
+		`assetName          = "macos-arm64.json"`,
+		`phoneReleasesRepo = "orzelig/ngp-phone-releases"`,
+		`phoneAssetName    = "android.json"`,
+	} {
+		if !strings.Contains(s, lit) {
+			t.Errorf("main.go has no constant %s", lit)
+		}
+	}
+	if pinnedPublicKeyHex == phonePublicKeyHex {
+		t.Error("the browser and the phone share a key")
+	}
+	want := []source{
+		{asset: assetName, repo: releasesRepo, keyHex: pinnedPublicKeyHex},
+		{asset: phoneAssetName, repo: phoneReleasesRepo, keyHex: phonePublicKeyHex},
+	}
+	if len(sources) != len(want) {
+		t.Fatalf("sources has %d entries, want %d", len(sources), len(want))
+	}
+	for i, w := range want {
+		got := sources[i]
+		if got.asset != w.asset || got.repo != w.repo || got.keyHex != w.keyHex {
+			t.Errorf("sources[%d] = %s %s %s, want %s %s %s", i, got.asset, got.repo, got.keyHex, w.asset, w.repo, w.keyHex)
+		}
+	}
+	// Each source reads only its own version rule.
+	if _, err := sources[0].parse("1.2.3"); err == nil {
+		t.Error("the browser source parses a phone version")
+	}
+	if _, err := sources[1].parse("156.0.8078.80-ngp.30"); err == nil {
+		t.Error("the phone source parses a browser version")
+	}
+}
+
+func TestPhoneKeyIsPinned(t *testing.T) {
+	k, err := hex.DecodeString(phonePublicKeyHex)
+	if err != nil || len(k) != ed25519.PublicKeySize {
+		t.Fatalf("phone key: %v, len %d", err, len(k))
+	}
+	for _, src := range sources {
+		if _, err := newConfig(src, githubAPIBase, t.TempDir(), http.DefaultClient); err != nil {
+			t.Errorf("%s: %v", src.asset, err)
+		}
+	}
+}
+
+func TestPhoneVersionRule(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1.2.2", "1.2.3", -1},
+		{"1.9.0", "1.10.0", -1},
+		{"0.99.99", "1.0.0", -1},
+		{"1.07.0", "1.7.0", 0},
+		{"0.0.0", "0.0.0", 0},
+		{"99.99.99", "99.99.98", 1},
+	}
+	for _, c := range cases {
+		a, err := parsePhoneVersion(c.a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := parsePhoneVersion(c.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := compareVersions(a, b); got != c.want {
+			t.Errorf("compare(%s, %s) = %d, want %d", c.a, c.b, got, c.want)
+		}
+		if got := compareVersions(b, a); got != -c.want {
+			t.Errorf("compare(%s, %s) = %d, want %d", c.b, c.a, got, -c.want)
+		}
+	}
+	if v, _ := parsePhoneVersion("1.07.0"); v.String() != "1.07.0" {
+		t.Errorf("String() = %q, want the release's text", v.String())
+	}
+	for _, bad := range []string{"", "1.2", "1.2.3.4", "1.100.0", "100.0.0", "v1.2.3", "1.2.3 ", "1.2.3-rc1", "1.-2.3", "156.0.8078.80-ngp.30", "1.2.٣"} {
+		if _, err := parsePhoneVersion(bad); err == nil {
+			t.Errorf("parsePhoneVersion(%q) accepted", bad)
+		}
+	}
+	if _, err := parseVersion("1.2.3"); err == nil {
+		t.Error("parseVersion accepted a phone version")
+	}
+}
+
+func phoneJSON(m manifest) string {
+	return fmt.Sprintf("{\n  \"version\": %q,\n  \"url\": %q,\n  \"sha256\": %q,\n  \"sig\": %q\n}\n", m.Version, m.URL, m.SHA256, m.Sig)
+}
+
+func TestAndroidInstalls(t *testing.T) {
+	pub, priv := throwawayKey(t)
+	f := newPhoneGitHub(t)
+	m := signed(priv, "1.2.3")
+	f.asset = mustJSON(t, map[string]any{"version": m.Version, "url": m.URL, "sha256": m.SHA256, "sig": m.Sig, "extra": "<unsigned>"})
+	dir := t.TempDir()
+
+	msg, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "installed 1.2.3 (was none) from release v1.2.3"; msg != want {
+		t.Errorf("msg = %q, want %q", msg, want)
+	}
+	p := filepath.Join(dir, phoneAssetName)
+	assertBytes(t, p, []byte(phoneJSON(m)))
+	st, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o644 {
+		t.Errorf("mode = %v, want 0644", st.Mode().Perm())
+	}
+	assertOnly(t, dir, phoneAssetName)
+	for _, req := range f.requests {
+		if !strings.HasPrefix(req, "/repos/"+phoneReleasesRepo+"/") {
+			t.Errorf("android pull asked %s", req)
+		}
+	}
+}
+
+func TestAndroidNewerEqualAndOlder(t *testing.T) {
+	pub, priv := throwawayKey(t)
+	for _, c := range []struct {
+		served, release, msg string
+		installs             bool
+	}{
+		{"1.2.2", "1.2.3", "installed 1.2.3 (was 1.2.2) from release v1.2.3", true},
+		{"1.9.0", "1.10.0", "installed 1.10.0 (was 1.9.0) from release v1.2.3", true},
+		{"1.7.0", "1.07.0", "current: serving 1.7.0, release v1.2.3 has the same", false},
+		{"1.7.0", "1.7.0", "current: serving 1.7.0, release v1.2.3 has the same", false},
+		{"1.7.0", "1.6.9", "kept 1.7.0: release v1.2.3 has older 1.6.9", false},
+		{"1.10.0", "1.9.99", "kept 1.10.0: release v1.2.3 has older 1.9.99", false},
+	} {
+		t.Run(c.served+">"+c.release, func(t *testing.T) {
+			f := newPhoneGitHub(t)
+			m := signed(priv, c.release)
+			f.asset = mustJSON(t, m)
+			dir := t.TempDir()
+			before := append(mustJSON(t, signed(priv, c.served)), ' ', '\n')
+			p := filepath.Join(dir, phoneAssetName)
+			if err := os.WriteFile(p, before, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if msg != c.msg {
+				t.Errorf("msg = %q, want %q", msg, c.msg)
+			}
+			if c.installs {
+				assertBytes(t, p, []byte(phoneJSON(m)))
+			} else {
+				assertBytes(t, p, before)
+			}
+			assertOnly(t, dir, phoneAssetName)
+		})
+	}
+}
+
+func TestAndroidRejectsAndKeepsServed(t *testing.T) {
+	pub, priv := throwawayKey(t)
+	good := signed(priv, "1.2.4")
+	tampered := good
+	tampered.URL = "https://evil.example/NGP.apk"
+	field := func(drop string, empty bool) []byte {
+		o := map[string]any{"version": good.Version, "url": good.URL, "sha256": good.SHA256, "sig": good.Sig}
+		if empty {
+			o[drop] = ""
+		} else {
+			delete(o, drop)
+		}
+		return mustJSON(t, o)
+	}
+	cases := map[string]func(*fakeGitHub){
+		"tampered":      func(f *fakeGitHub) { f.asset = mustJSON(t, tampered) },
+		"bad signature": func(f *fakeGitHub) { _, other := throwawayKey(t); f.asset = mustJSON(t, signed(other, good.Version)) },
+		"older":         func(f *fakeGitHub) { f.asset = mustJSON(t, signed(priv, "1.2.2")) },
+		"equal":         func(f *fakeGitHub) { f.asset = mustJSON(t, signed(priv, "1.2.3")) },
+		"no asset":      func(f *fakeGitHub) { f.assetName = "macos-arm64.json" },
+		"404":           func(f *fakeGitHub) { f.latestCode = http.StatusNotFound },
+		"prerelease":    func(f *fakeGitHub) { f.prerelease = true; f.asset = mustJSON(t, good) },
+		"invalid JSON":  func(f *fakeGitHub) { f.asset = []byte(`{"version":`) },
+	}
+	for _, v := range []string{"1.2", "1.2.3.4", "1.100.0", "v1.2.3", "156.0.8078.80-ngp.30"} {
+		v := v
+		cases["version "+v] = func(f *fakeGitHub) { f.asset = mustJSON(t, signed(priv, v)) }
+	}
+	for _, name := range []string{"version", "url", "sha256", "sig"} {
+		name := name
+		cases["missing "+name] = func(f *fakeGitHub) { f.asset = field(name, false) }
+		cases["empty "+name] = func(f *fakeGitHub) { f.asset = field(name, true) }
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newPhoneGitHub(t)
+			setup(f)
+			dir := t.TempDir()
+			before := mustJSON(t, signed(priv, "1.2.3"))
+			p := filepath.Join(dir, phoneAssetName)
+			if err := os.WriteFile(p, before, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			msg, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir))
+			if err == nil && name != "older" && name != "equal" {
+				t.Fatalf("run succeeded: %s", msg)
+			}
+			assertBytes(t, p, before)
+			assertOnly(t, dir, phoneAssetName)
+		})
+	}
+}
+
+func TestAndroidNoReleaseYetIsNamed(t *testing.T) {
+	pub, _ := throwawayKey(t)
+	f := newPhoneGitHub(t)
+	f.latestCode = http.StatusNotFound
+	dir := t.TempDir()
+	_, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir))
+	want := "latest release: HTTP 404 (orzelig/ngp-phone-releases has no release yet, or is not public)"
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
+	}
+	assertOnly(t, dir)
+}
+
+func TestAndroidNoAssetNamesTag(t *testing.T) {
+	pub, _ := throwawayKey(t)
+	f := newPhoneGitHub(t)
+	f.assetName = "other.json"
+	_, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), t.TempDir()))
+	if err == nil || !strings.Contains(err.Error(), "release v1.2.3 has no android.json asset") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A manifest signed with one platform's key never verifies for the other.
+func TestCrossKeyRejected(t *testing.T) {
+	browserPub, browserPriv := throwawayKey(t)
+	phonePub, phonePriv := throwawayKey(t)
+
+	t.Run("browser key at android", func(t *testing.T) {
+		f := newPhoneGitHub(t)
+		f.asset = mustJSON(t, signed(browserPriv, "1.2.3"))
+		dir := t.TempDir()
+		_, err := run(context.Background(), sourceConfig(t, f, phoneSource(phonePub), dir))
+		if err == nil || !strings.Contains(err.Error(), "bad signature") {
+			t.Fatalf("err = %v", err)
+		}
+		assertOnly(t, dir)
+	})
+	t.Run("phone key at macos", func(t *testing.T) {
+		f := newFakeGitHub(t)
+		f.asset = mustJSON(t, signed(phonePriv, "156.0.8078.80-ngp.30"))
+		dir := t.TempDir()
+		before := mustJSON(t, signed(browserPriv, "156.0.8078.79-ngp.29"))
+		p := writeServed(t, dir, before)
+		_, err := run(context.Background(), sourceConfig(t, f, browserSource(browserPub), dir))
+		if err == nil || !strings.Contains(err.Error(), "bad signature") {
+			t.Fatalf("err = %v", err)
+		}
+		assertBytes(t, p, before)
+		assertOnlyServed(t, dir)
+	})
+	t.Run("real browser vector at the real android source", func(t *testing.T) {
+		f := newPhoneGitHub(t)
+		f.asset = mustJSON(t, ngp29)
+		dir := t.TempDir()
+		_, err := run(context.Background(), sourceConfig(t, f, sources[1], dir))
+		if err == nil || !strings.Contains(err.Error(), "bad signature") {
+			t.Fatalf("err = %v", err)
+		}
+		assertOnly(t, dir)
+	})
+}
+
+func TestRunAllAndroidFailingLeavesMacOS(t *testing.T) {
+	browserPub, browserPriv := throwawayKey(t)
+	phonePub, _ := throwawayKey(t)
+	mac := newFakeGitHub(t)
+	m := signed(browserPriv, "156.0.8078.80-ngp.30")
+	mac.asset = mustJSON(t, m)
+	phone := newPhoneGitHub(t)
+	phone.latestCode = http.StatusNotFound
+	srv := bothGitHub(t, mac, phone)
+	dir := t.TempDir()
+	writeServed(t, dir, mustJSON(t, signed(browserPriv, "156.0.8078.79-ngp.29")))
+
+	lines, failed := runAll(context.Background(), []source{browserSource(browserPub), phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if !failed {
+		t.Error("run did not fail")
+	}
+	want := []string{
+		"macos-arm64.json: installed 156.0.8078.80-ngp.30 (was 156.0.8078.79-ngp.29) from release v156.0.8078.80-ngp.30",
+		"android.json: failed: latest release: HTTP 404 (orzelig/ngp-phone-releases has no release yet, or is not public)",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("lines =\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+	assertBytes(t, filepath.Join(dir, assetName), []byte(phoneJSON(m)))
+	assertOnly(t, dir, assetName)
+}
+
+func TestRunAllNoAndroidAssetLeavesMacOS(t *testing.T) {
+	browserPub, browserPriv := throwawayKey(t)
+	phonePub, _ := throwawayKey(t)
+	mac := newFakeGitHub(t)
+	mac.asset = mustJSON(t, signed(browserPriv, "156.0.8078.80-ngp.30"))
+	phone := newPhoneGitHub(t)
+	phone.assetName = "NGP.apk"
+	srv := bothGitHub(t, mac, phone)
+	dir := t.TempDir()
+
+	lines, failed := runAll(context.Background(), []source{browserSource(browserPub), phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if !failed || len(lines) != 2 || !strings.HasPrefix(lines[0], "macos-arm64.json: installed ") ||
+		lines[1] != "android.json: failed: release v1.2.3 has no android.json asset" {
+		t.Fatalf("failed %v, lines %q", failed, lines)
+	}
+	assertOnly(t, dir, assetName)
+}
+
+func TestRunAllMacOSFailingLeavesAndroid(t *testing.T) {
+	browserPub, browserPriv := throwawayKey(t)
+	phonePub, phonePriv := throwawayKey(t)
+	mac := newFakeGitHub(t)
+	_, other := throwawayKey(t)
+	mac.asset = mustJSON(t, signed(other, "156.0.8078.80-ngp.30"))
+	phone := newPhoneGitHub(t)
+	pm := signed(phonePriv, "1.2.3")
+	phone.asset = mustJSON(t, pm)
+	srv := bothGitHub(t, mac, phone)
+	dir := t.TempDir()
+	before := mustJSON(t, signed(browserPriv, "156.0.8078.79-ngp.29"))
+	p := writeServed(t, dir, before)
+
+	lines, failed := runAll(context.Background(), []source{browserSource(browserPub), phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if !failed {
+		t.Error("run did not fail")
+	}
+	want := []string{
+		"macos-arm64.json: failed: release v156.0.8078.80-ngp.30: bad signature",
+		"android.json: installed 1.2.3 (was none) from release v1.2.3",
+	}
+	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
+		t.Errorf("lines =\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+	assertBytes(t, p, before)
+	assertBytes(t, filepath.Join(dir, phoneAssetName), []byte(phoneJSON(pm)))
+	assertOnly(t, dir, assetName, phoneAssetName)
+}
+
+func TestRunAllBothGood(t *testing.T) {
+	browserPub, browserPriv := throwawayKey(t)
+	phonePub, phonePriv := throwawayKey(t)
+	mac := newFakeGitHub(t)
+	mac.asset = mustJSON(t, signed(browserPriv, "156.0.8078.80-ngp.30"))
+	phone := newPhoneGitHub(t)
+	phone.asset = mustJSON(t, signed(phonePriv, "1.2.3"))
+	srv := bothGitHub(t, mac, phone)
+	dir := t.TempDir()
+
+	lines, failed := runAll(context.Background(), []source{browserSource(browserPub), phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if failed {
+		t.Errorf("run failed: %q", lines)
+	}
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "macos-arm64.json: installed ") || !strings.HasPrefix(lines[1], "android.json: installed ") {
+		t.Errorf("lines = %q", lines)
+	}
+	assertOnly(t, dir, assetName, phoneAssetName)
+
+	// A second run is a no-op for both, still one line each.
+	lines, failed = runAll(context.Background(), []source{browserSource(browserPub), phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if failed || len(lines) != 2 || !strings.HasPrefix(lines[0], "macos-arm64.json: current: ") || !strings.HasPrefix(lines[1], "android.json: current: ") {
+		t.Errorf("second run: failed %v, lines %q", failed, lines)
+	}
+}
+
+func TestRunAllMalformedKeyFailsThatSourceOnly(t *testing.T) {
+	_, browserPriv := throwawayKey(t)
+	phonePub, phonePriv := throwawayKey(t)
+	mac := newFakeGitHub(t)
+	mac.asset = mustJSON(t, signed(browserPriv, "156.0.8078.80-ngp.30"))
+	phone := newPhoneGitHub(t)
+	phone.asset = mustJSON(t, signed(phonePriv, "1.2.3"))
+	srv := bothGitHub(t, mac, phone)
+	dir := t.TempDir()
+	bad := source{asset: assetName, repo: releasesRepo, keyHex: "zz", parse: parseVersion}
+
+	lines, failed := runAll(context.Background(), []source{bad, phoneSource(phonePub)}, srv.URL, dir, srv.Client())
+	if !failed || len(lines) != 2 || lines[0] != "macos-arm64.json: failed: pinned public key is malformed" || !strings.HasPrefix(lines[1], "android.json: installed ") {
+		t.Fatalf("failed %v, lines %q", failed, lines)
+	}
+	assertOnly(t, dir, phoneAssetName)
+}
+
+func TestAndroidTempsAreItsOwn(t *testing.T) {
+	pub, priv := throwawayKey(t)
+	f := newPhoneGitHub(t)
+	f.asset = mustJSON(t, signed(priv, "1.2.3"))
+	dir := t.TempDir()
+	for _, n := range []string{".android.json.tmp-x", ".macos-arm64.json.tmp-y"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".android.json.tmp-x")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale android temp still there: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".macos-arm64.json.tmp-y")); err != nil {
+		t.Errorf("the android source touched the macOS temp: %v", err)
+	}
+}
+
+func TestAndroidFailedRenameLeavesBoth(t *testing.T) {
+	pub, priv := throwawayKey(t)
+	f := newPhoneGitHub(t)
+	f.asset = mustJSON(t, signed(priv, "1.2.4"))
+	dir := t.TempDir()
+	macBefore := mustJSON(t, signed(priv, "156.0.8078.79-ngp.29"))
+	macP := writeServed(t, dir, macBefore)
+	before := mustJSON(t, signed(priv, "1.2.3"))
+	p := filepath.Join(dir, phoneAssetName)
+	if err := os.WriteFile(p, before, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := rename
+	rename = func(string, string) error { return errors.New("injected rename failure") }
+	defer func() { rename = orig }()
+
+	_, err := run(context.Background(), sourceConfig(t, f, phoneSource(pub), dir))
+	if err == nil || !strings.Contains(err.Error(), "injected rename failure") {
+		t.Fatalf("err = %v", err)
+	}
+	assertBytes(t, p, before)
+	assertBytes(t, macP, macBefore)
+	assertOnly(t, dir, assetName, phoneAssetName)
 }

@@ -22,7 +22,7 @@ before changing it, and what Or has to look at before it merges.
 | `site/` | ngp.one, static HTML served by Caddy; the download page reads its link and version from the served update manifest (ADR 0003) |
 | `site/tokens.css` | The design-token source: NGP's design3 colours, glass layers, type sizes and font stack as `--ngp-*` custom properties, in one `:root` rule and nothing else (ADR 0004) |
 | `site/update/` | The browser's signed update manifest: now only the seed for an empty `/var/lib/ngp-update` on the VM, which is what ngp.one serves. Never edited by hand |
-| `identity/cmd/manifest-pull/` | The VM's update-manifest puller: verifies the latest `orzelig/ngp-releases` manifest against a pinned key and installs it into `/var/lib/ngp-update` (ADR 0001, `docs/runbooks/manifest-pull.md`) |
+| `identity/cmd/manifest-pull/` | The VM's update-manifest puller: for each of two fixed sources, `macos-arm64.json` from `orzelig/ngp-releases` and `android.json` from `orzelig/ngp-phone-releases`, verifies the latest release's manifest against that source's own pinned key and installs it into `/var/lib/ngp-update`; the sources are independent, and the run fails if either did (ADR 0001, ADR 0019, `docs/runbooks/manifest-pull.md`) |
 | `identity/cmd/site-pull/` | The VM's site puller: fetches `orzelig/ngp-sync` `main` anonymously into `/var/lib/ngp-site-pull` and makes the checkout's `site/` match it, file by file, never touching `site/update/` (ADR 0002, `docs/runbooks/site-pull.md`) |
 | `caddy/`, `docker-compose.yml`, `provision/` | How the VM runs and is provisioned |
 | `scripts/` | Test helpers, and tools that reach the VM, its telemetry and real browsers |

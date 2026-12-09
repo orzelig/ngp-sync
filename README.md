@@ -144,6 +144,10 @@ seeds an empty directory on a fresh VM, so a release no longer needs to commit
 the manifest here, and a redeploy never puts an older one back. See
 [`docs/runbooks/manifest-pull.md`](docs/runbooks/manifest-pull.md) and
 [ADR 0001](docs/adr/0001-update-manifest-served-from-vm-only-directory.md).
+The same puller also serves NGP Phone's `update/android.json`, from the latest
+release of `orzelig/ngp-phone-releases` and verified against the phone's own
+pinned key; it has no seed, so ngp.one answers 404 for it until the first
+signed phone cut ([ADR 0019](docs/adr/0019-update-manifests-for-the-phone-are-pulled-by-the-same-puller.md)).
 The home page fills its download link and version from `/update/macos-arm64.json`
 when it loads, so an installed release shows there with no edit; the values
 hard-coded in `site/index.html` are only the fallback shown when the manifest

@@ -35,10 +35,12 @@ if [ ! -f .env ]; then
   exit 1
 fi
 
-# The update manifest ngp.one serves lives in /var/lib/ngp-update, outside this
-# checkout, so a redeploy never puts an older one back. The tracked
-# site/update/macos-arm64.json only seeds an empty directory; the puller keeps
-# it current from orzelig/ngp-releases (docs/runbooks/manifest-pull.md).
+# The update manifests ngp.one serves live in /var/lib/ngp-update, outside this
+# checkout, so a redeploy never puts an older one back. The puller keeps both
+# current: macos-arm64.json from orzelig/ngp-releases and android.json from
+# orzelig/ngp-phone-releases (docs/runbooks/manifest-pull.md, ADR 0019). The
+# tracked site/update/macos-arm64.json only seeds an empty directory; android.json
+# has no seed, so ngp.one answers 404 for it until the first signed phone cut.
 install -d -o 65532 -g 65532 -m 0755 /var/lib/ngp-update
 [ -e /var/lib/ngp-update/macos-arm64.json ] ||
   install -m 0644 site/update/macos-arm64.json /var/lib/ngp-update/macos-arm64.json
@@ -47,9 +49,14 @@ install -m 0644 provision/systemd/ngp-manifest-pull.service provision/systemd/ng
 systemctl daemon-reload
 systemctl enable --now ngp-manifest-pull.timer
 # Pull once now so the VM is current at once. A failed pull (no release with
-# the asset yet, GitHub down) must not fail the setup: the timer retries.
-systemctl start ngp-manifest-pull.service ||
+# the asset yet, GitHub down) must not fail the setup: the timer retries. The
+# run fails if either source failed, so the warning shows which one, from that
+# run's own failed: lines; reading the journal must not fail the setup either.
+pull_since="$(date '+%Y-%m-%d %H:%M:%S')"
+if ! systemctl start ngp-manifest-pull.service; then
   echo "first manifest pull failed; the timer retries every 15 minutes (journalctl -u ngp-manifest-pull)"
+  journalctl -u ngp-manifest-pull --since "$pull_since" --no-pager -o cat 2>/dev/null | grep 'failed:' || true
+fi
 
 # The served site/ follows orzelig/ngp-sync main: the site puller fetches main
 # into a clone in /var/lib/ngp-site-pull, outside this checkout, and writes
