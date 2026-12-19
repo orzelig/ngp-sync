@@ -559,6 +559,28 @@ test('privacy.html: the On the phone bullet, word for word', () => {
   );
 });
 
+// Home in NGP Browser (ngp-sync#50): the whole bullet, word for word, second
+// in NGP Browser. The page's ’ stands for the issue's straight apostrophe.
+const HOME_BULLET =
+  'Home (only if you sign in to Grok). If you sign in to Grok (xAI) in NGP, the browser sends Grok the site and title of every open tab, and what the pages it picks show, every 5 minutes while NGP is open. It goes straight from your Mac to xAI, under xAI’s privacy policy; our servers never receive it. NGP asks before reading banks, health sites and password managers it knows, and never reads private windows. A switch in Settings turns this off.';
+
+test('privacy.html: the Home bullet, word for word, right after Search in NGP Browser', () => {
+  const src = read('privacy.html');
+  const body = src.match(/<h2>NGP Browser<\/h2>([\s\S]*?)<h2>/)[1];
+  const raw = [...body.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1]);
+  const items = raw.map(textOf);
+  assert.equal(items.length, 5, 'NGP Browser has 5 bullets');
+  assert.ok(items[0].startsWith('Search.'), 'Search comes first');
+  assert.equal(items[1], HOME_BULLET);
+  assert.ok(items[2].startsWith('Extensions.'), 'Extensions follows Home');
+  assert.ok(
+    raw[1].startsWith('<strong>Home (only if you sign in to Grok).</strong> '),
+    'the lead-in is the bold part, like its siblings',
+  );
+  const all = [...src.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  assert.equal(all.filter((t) => t.startsWith('Home (only if you sign in to Grok).')).length, 1, 'one Home bullet');
+});
+
 test('site pages: no email address', () => {
   for (const { name, src } of pages()) {
     // CSS at-rules (@media) are not addresses; everything outside <style> is checked.
