@@ -22,7 +22,7 @@ COPY 0003-ngp-seal.patch /tmp/0003-ngp-seal.patch
 RUN git apply --index /tmp/0003-ngp-seal.patch
 RUN CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -o main .
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --update ca-certificates
 COPY --from=builder /src/main main
 EXPOSE 8295

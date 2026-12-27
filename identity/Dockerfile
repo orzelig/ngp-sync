@@ -5,7 +5,7 @@ COPY *.go ./
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -o /identity .
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates
 COPY --from=build /identity /identity
 VOLUME /data
