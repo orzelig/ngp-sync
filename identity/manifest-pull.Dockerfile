@@ -7,7 +7,7 @@ COPY go.mod ./
 COPY cmd/manifest-pull ./cmd/manifest-pull
 RUN CGO_ENABLED=0 go build -o /manifest-pull ./cmd/manifest-pull
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates
 COPY --from=build /manifest-pull /manifest-pull
 USER 65532:65532

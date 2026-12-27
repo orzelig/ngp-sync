@@ -7,7 +7,7 @@
 # script (`node --test`, so `ci` needs Node 18 or newer on the PATH). gosync
 # needs DynamoDB and Redis and is checked by hand with docker compose (AGENTS.md).
 
-GO_VERSION := 1.27.0
+GO_VERSION := 1.27.5
 # The crew's computers are Debian with no Go, so `setup` puts one under the
 # home's cache, and every target uses it when no `go` is on the PATH.
 GO_HOME := $(HOME)/.cache/ngp-go/go$(GO_VERSION)

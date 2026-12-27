@@ -8,7 +8,7 @@ COPY go.mod ./
 COPY cmd/site-pull ./cmd/site-pull
 RUN CGO_ENABLED=0 go build -o /site-pull ./cmd/site-pull
 
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates git
 COPY --from=build /site-pull /site-pull
 # The unit overrides this with --user set to the owner of the checkout's site/
