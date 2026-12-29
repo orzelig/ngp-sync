@@ -231,8 +231,14 @@ function readTokens() {
   return decls;
 }
 
+// Every page under site/, by its path from site/: the top-level pages, and
+// the pages in folders (the redirect pages, `terms/index.html`). `update/` is
+// the manifest puller's and holds no page.
 function pages() {
-  const names = fs.readdirSync(SITE).filter((f) => f.endsWith('.html')).sort();
+  const names = fs.readdirSync(SITE, { recursive: true })
+    .map((f) => String(f).split(path.sep).join('/'))
+    .filter((f) => f.endsWith('.html') && !f.startsWith('update/'))
+    .sort();
   assert.ok(names.includes('index.html'), 'the page list is read from site/');
   return names.map((name) => ({ name, src: fs.readFileSync(path.join(SITE, name), 'utf8') }));
 }
@@ -639,6 +645,30 @@ test('privacy.html: Your choices names the web viewer, web sign-ins and Sign out
   assert.ok(!items.includes('Your account page shows what’s synced and lets you remove devices and log out.'));
   assert.ok(items.includes(COOKIE_SENTENCE), 'the cookie sentence is word for word');
 });
+
+// The addresses without `.html`. The browser's first-run page links to
+// ngp.one/terms and ngp.one/privacy, and shipped versions keep those links.
+// Caddy's file_server serves a folder's index.html (and sends /terms to
+// /terms/ first), so each address is a folder whose page sends the reader to
+// the one copy of the text. It holds none of the legal text itself.
+for (const [name, title] of [['terms', 'Terms of Service'], ['privacy', 'Privacy Policy']]) {
+  test(`/${name}: a redirect page that sends the reader to /${name}.html`, () => {
+    const src = read(`${name}/index.html`);
+    assert.ok(fs.statSync(path.join(SITE, `${name}.html`)).isFile(), `site/${name}.html is still there`);
+    const refresh = [...src.matchAll(/<meta\b[^>]*\bhttp-equiv="refresh"[^>]*>/gi)];
+    assert.equal(refresh.length, 1, 'exactly one refresh meta');
+    assert.match(refresh[0][0], new RegExp(`\\bcontent="0; url=/${name}\\.html"`));
+    assert.ok(refresh[0].index < src.search(/<\/head>/i), 'the refresh meta is in <head>');
+    assert.doesNotMatch(src, /<script\b/i, 'no script');
+    const body = src.match(/<body>([\s\S]*?)<\/body>/);
+    assert.ok(body, 'the page has a <body>');
+    assert.equal(
+      body[1].replace(/<!--[\s\S]*?-->/g, '').trim(),
+      `<p><a href="/${name}.html">${title}</a></p>`,
+      'the body is one link to the page, for a browser that does not follow the refresh',
+    );
+  });
+}
 
 // One cookie, no analytics: no page sets a cookie or loads anything from
 // another host, and Caddy sets none.
