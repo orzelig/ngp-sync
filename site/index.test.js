@@ -234,11 +234,22 @@ function readTokens() {
 // Every page under site/, by its path from site/: the top-level pages, and
 // the pages in folders (the redirect pages, `terms/index.html`). `update/` is
 // the manifest puller's and holds no page.
+// It walks the folders itself: `readdirSync`'s `recursive` option
+// needs Node 18.17, and Node 18.0 would list the top level only.
+function htmlUnder(dir, prefix) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix + e.name;
+    if (e.isDirectory()) {
+      if (rel !== 'update') out.push(...htmlUnder(path.join(dir, e.name), `${rel}/`));
+    } else if (e.name.endsWith('.html')) out.push(rel);
+  }
+  return out;
+}
+
 function pages() {
-  const names = fs.readdirSync(SITE, { recursive: true })
-    .map((f) => String(f).split(path.sep).join('/'))
-    .filter((f) => f.endsWith('.html') && !f.startsWith('update/'))
-    .sort();
+  const names = htmlUnder(SITE, '').sort();
+  assert.ok(names.includes('terms/index.html'), 'the page list has the pages in folders');
   assert.ok(names.includes('index.html'), 'the page list is read from site/');
   return names.map((name) => ({ name, src: fs.readFileSync(path.join(SITE, name), 'utf8') }));
 }
