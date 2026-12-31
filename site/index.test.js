@@ -397,7 +397,13 @@ function parseDate(s) {
   assert.ok(m, `"${s}" is a Month D, YYYY date`);
   const month = MONTHS.indexOf(m[1]);
   assert.ok(month >= 0, `"${m[1]}" is a month`);
-  return Date.UTC(+m[3], month, +m[2]);
+  const time = Date.UTC(+m[3], month, +m[2]);
+  const d = new Date(time);
+  assert.ok(
+    d.getUTCFullYear() === +m[3] && d.getUTCMonth() === month && d.getUTCDate() === +m[2],
+    `"${s}" is a real calendar day`,
+  );
+  return time;
 }
 function effective(src) {
   const m = src.match(/<p class="date">Effective: ([^<]+)<\/p>/);
