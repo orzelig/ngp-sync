@@ -20,6 +20,7 @@ before changing it, and what Or has to look at before it merges.
 | `identity/seal.go` | Opens go-sync's sealed rows for the viewer; no seal function outside tests (ADR 0010, ADR 0013) |
 | `identity/pbwire.go` | The viewer's standard-library protobuf wire reader, with each field cited from go-sync's `sync_pb` at `GO_SYNC_REF` |
 | `site/` | ngp.one, static HTML served by Caddy; the download page reads its link and version from the served update manifest (ADR 0003) |
+| `site/terms/`, `site/privacy/` | ngp.one/terms and ngp.one/privacy, the addresses the browser's first-run page links to: each `index.html` holds no legal text and sends the reader to `/terms.html` or `/privacy.html`. Shipped browsers keep these links, so the folders are never removed |
 | `site/tokens.css` | The design-token source: NGP's design3 colours, glass layers, type sizes and font stack as `--ngp-*` custom properties, in one `:root` rule and nothing else (ADR 0004) |
 | `site/update/` | The browser's signed update manifest: now only the seed for an empty `/var/lib/ngp-update` on the VM, which is what ngp.one serves. Never edited by hand |
 | `identity/cmd/manifest-pull/` | The VM's update-manifest puller: for each of two fixed sources, `macos-arm64.json` from `orzelig/ngp-releases` and `android.json` from `orzelig/ngp-phone-releases`, verifies the latest release's manifest against that source's own pinned key and installs it into `/var/lib/ngp-update`; the sources are independent, and the run fails if either did (ADR 0001, ADR 0019, `docs/runbooks/manifest-pull.md`) |
