@@ -414,7 +414,13 @@ function parseDate(s) {
   assert.ok(m, `"${s}" is a Month D, YYYY date`);
   const month = MONTHS.indexOf(m[1]);
   assert.ok(month >= 0, `"${m[1]}" is a month`);
-  return Date.UTC(+m[3], month, +m[2]);
+  const time = Date.UTC(+m[3], month, +m[2]);
+  const d = new Date(time);
+  assert.ok(
+    d.getUTCFullYear() === +m[3] && d.getUTCMonth() === month && d.getUTCDate() === +m[2],
+    `"${s}" is a real calendar day`,
+  );
+  return time;
 }
 function effective(src) {
   const m = src.match(/<p class="date">Effective: ([^<]+)<\/p>/);
@@ -499,11 +505,12 @@ test('terms.html: unchanged sections match the previous Terms word for word', ()
   }
 });
 
-test('terms.html: What changed comes first and links to the previous Terms', () => {
+// The December 16 Terms are in effect, and the DuckDuckGo revision is not
+// material (Or, December 29, 2026), so the Terms carry no What changed note.
+// The archive stays as it is (ADR 0007).
+test('terms.html: no What changed note, and the archive keeps its notice', () => {
   const src = read('terms.html');
-  const m = src.match(/<p class="date">[^<]*<\/p>\s*(<p id="what-changed">[\s\S]*?<\/p>)/);
-  assert.ok(m, '#what-changed directly follows .date');
-  assert.match(m[1], /<a href="\/terms-previous\.html">previous Terms<\/a>/);
+  assert.doesNotMatch(src, /what-changed/);
   const notice = read('terms-previous.html').match(PREVIOUS_NOTICE);
   assert.ok(notice, 'terms-previous.html has #previous-notice');
   assert.match(notice[0], /<a href="\/terms\.html">current Terms<\/a>/);
@@ -517,14 +524,15 @@ test('terms-previous.html: the baseline Terms plus one notice', () => {
   assert.equal(sha, PREVIOUS_TERMS_SHA256);
 });
 
-// The Terms date is pinned on its own; the Privacy date moves with a revision
-// that is not material: the merge day, with no What changed note (ADR 0009).
-test('legal pages: the Terms date is pinned, and the archive names it', () => {
+// A revision that is not material takes the merge day, with no What changed
+// note (ADR 0009). The archive's notice names December 16, 2026, the day the
+// Terms that replaced it took effect; the Terms date is never before it.
+test('legal pages: the Terms date is valid, and the archive names December 16, 2026', () => {
   const terms = effective(read('terms.html'));
-  assert.equal(terms, parseDate('December 16, 2026'));
+  assert.ok(terms >= parseDate('December 16, 2026'));
   const m = read('terms-previous.html').match(PREVIOUS_NOTICE)[0].match(/take effect on ([^.]+)\./);
   assert.ok(m, 'the notice names a date');
-  assert.equal(parseDate(m[1]), terms);
+  assert.equal(parseDate(m[1]), parseDate('December 16, 2026'));
 });
 
 test('privacy.html: a valid Effective date no earlier than December 2, 2026, and no What changed note', () => {
@@ -581,15 +589,39 @@ test('privacy.html: the On the phone bullet, word for word', () => {
 const HOME_BULLET =
   'Home (only if you sign in to Grok). If you sign in to Grok (xAI) in NGP, the browser sends Grok the site and title of every open tab, and what the pages it picks show, every 5 minutes while NGP is open. It goes straight from your Mac to xAI, under xAI’s privacy policy; our servers never receive it. NGP asks before reading banks, health sites and password managers it knows, and never reads private windows. A switch in Settings turns this off.';
 
+// Address bar suggestions: Apple on the Mac, and DuckDuckGo only by choice.
+// The whole bullet, word for word, third in NGP Browser.
+const SUGGESTIONS_BULLET =
+  'Suggestions. As you type in the address bar, NGP can suggest searches. They are made on your Mac with Apple’s on-device model; nothing you type is sent for them. In Settings you can turn suggestions off, or choose DuckDuckGo instead. DuckDuckGo is never used unless you choose it, and that choice is yours. If you choose it, what you type in the address bar goes straight from your Mac to DuckDuckGo at least half a second after you stop typing, before you press Return, under DuckDuckGo’s privacy policy. DuckDuckGo also receives your IP address, your browser and system type, and your preferred languages, like any website you visit. NGP sends no cookies and not the address of the page you have open. Nothing is sent from a private window, when you type a web address, or when the text looks like it may be private. Our servers never receive what you type.';
+
+test('privacy.html: the Suggestions bullet, word for word, and DuckDuckGo in Outside services', () => {
+  const src = read('privacy.html');
+  const body = src.match(/<h2>NGP Browser<\/h2>([\s\S]*?)<h2>/)[1];
+  const items = [...body.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  assert.equal(items[2], SUGGESTIONS_BULLET);
+  const outside = src.match(/<h2>Outside services<\/h2>([\s\S]*?)<h2>/)[1];
+  const services = [...outside.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => textOf(m[1]));
+  const at = services.indexOf('DuckDuckGo: address bar suggestions in NGP Browser, only if you choose it in Settings.');
+  assert.ok(at > 0, 'Outside services lists DuckDuckGo');
+  assert.ok(services[at - 1].startsWith('Cursor:'), 'DuckDuckGo follows Cursor');
+});
+
+test('terms.html: section 8 names DuckDuckGo and the choice to turn a service on', () => {
+  const body = sections(read('terms.html'))[7].body;
+  assert.ok(body.includes('Cursor (if you connect Grok Bot), DuckDuckGo (address bar suggestions, if you choose it in Settings), Google ('));
+  assert.ok(body.endsWith('we are not responsible for them. Some of these services are off until you turn them on. Turning one on is your choice, and you are responsible for it.'));
+});
+
 test('privacy.html: the Home bullet, word for word, right after Search in NGP Browser', () => {
   const src = read('privacy.html');
   const body = src.match(/<h2>NGP Browser<\/h2>([\s\S]*?)<h2>/)[1];
   const raw = [...body.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((m) => m[1]);
   const items = raw.map(textOf);
-  assert.equal(items.length, 5, 'NGP Browser has 5 bullets');
+  assert.equal(items.length, 6, 'NGP Browser has 6 bullets');
   assert.ok(items[0].startsWith('Search.'), 'Search comes first');
   assert.equal(items[1], HOME_BULLET);
-  assert.ok(items[2].startsWith('Extensions.'), 'Extensions follows Home');
+  assert.ok(items[2].startsWith('Suggestions.'), 'Suggestions follows Home');
+  assert.ok(items[3].startsWith('Extensions.'), 'Extensions follows Suggestions');
   assert.ok(
     raw[1].startsWith('<strong>Home (only if you sign in to Grok).</strong> '),
     'the lead-in is the bold part, like its siblings',
